@@ -5148,6 +5148,18 @@ const loadWeekAvailability = async (service, weekStart) => {
     const accountOwnerPath = landingState.demoLinks.accountOwnerPath || "";
     const userOneDemoUrl = userOnePath ? `${window.location.origin}${userOnePath}` : "";
     const userOneDemoQrImageUrl = userOneDemoUrl ? buildQrImageUrl(userOneDemoUrl, 320) : "";
+    /** Sätts efter idle (se append) – undvik att api.qrserver tar nätverk före kritisk laddning. */
+    const landingDemoQrImg =
+      userOneDemoQrImageUrl &&
+      createElement("img", {
+        className: "landing-qr-image",
+        attrs: {
+          alt: "QR-kod till demo-användare 1",
+          loading: "lazy",
+          decoding: "async",
+          fetchpriority: "low",
+        },
+      });
     const demoCards = [];
     if (userOnePath) {
       demoCards.push(
@@ -5425,16 +5437,7 @@ const loadWeekAvailability = async (service, weekStart) => {
                 children: [
                   createElement("div", {
                     className: "landing-photo-placeholder-copy",
-                    children: [
-                      createElement("img", {
-                        className: "landing-qr-image",
-                        attrs: {
-                          src: userOneDemoQrImageUrl,
-                          alt: "QR-kod till demo-användare 1",
-                          loading: "lazy",
-                        },
-                      }),
-                    ],
+                    children: [landingDemoQrImg].filter(Boolean),
                   }),
                 ]
               }),
@@ -5474,6 +5477,17 @@ const loadWeekAvailability = async (service, weekStart) => {
       ],
     });
     app.append(landing);
+
+    if (landingDemoQrImg && userOneDemoQrImageUrl) {
+      const applyLandingDemoQrSrc = () => {
+        landingDemoQrImg.src = userOneDemoQrImageUrl;
+      };
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(applyLandingDemoQrSrc, { timeout: 8000 });
+      } else {
+        setTimeout(applyLandingDemoQrSrc, 0);
+      }
+    }
 
     const modal = CreateBrfModal({
       open: createBrfState.open,
