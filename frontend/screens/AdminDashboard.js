@@ -38,6 +38,13 @@ export const AdminDashboard = ({
   userListError,
   bookingObjects,
   bookingScreens,
+  vakaIntegration,
+  vakaApprovalIdDraft,
+  vakaBusy,
+  vakaError,
+  onVakaApprovalIdChange,
+  onVakaConnect,
+  onVakaDisconnect,
   onAdd,
   onCopy,
   onEdit,
@@ -147,6 +154,62 @@ export const AdminDashboard = ({
     ],
   });
 
+  const vakaConnected = Boolean(vakaIntegration?.connected);
+  const vakaSection = sectionCard({
+    title: "VAKA Online",
+    description: vakaConnected
+      ? `Ansluten${vakaIntegration?.customer_name ? `: ${vakaIntegration.customer_name}` : ""}${
+          vakaIntegration?.organisation_number ? ` (org.nr ${vakaIntegration.organisation_number})` : ""
+        }`
+      : "Aktivera appen i VAKA Online (Automated Subscription Flow), vänta tills webhooken lyckats, ange godkännande-ID och anslut.",
+    actions: vakaConnected
+      ? [
+          createElement("button", {
+            className: "secondary-button admin-btn-delete",
+            text: vakaBusy ? "Arbetar…" : "Koppla från",
+            onClick: onVakaDisconnect,
+            attrs: { disabled: Boolean(vakaBusy) },
+          }),
+        ]
+      : [
+          createElement("button", {
+            className: "primary-button",
+            text: vakaBusy ? "Ansluter…" : "Anslut",
+            onClick: onVakaConnect,
+            attrs: { disabled: Boolean(vakaBusy) || !String(vakaApprovalIdDraft || "").trim() },
+          }),
+        ],
+    content: createElement("div", {
+      className: "form-stack",
+      children: [
+        vakaError
+          ? createElement("div", { className: "error-state", text: vakaError })
+          : null,
+        !vakaConnected
+          ? createElement("label", {
+              className: "form-subfield",
+              children: [
+                createElement("span", { text: "Godkännande-ID från VAKA Online" }),
+                createElement("input", {
+                  className: "input",
+                  attrs: {
+                    type: "text",
+                    value: vakaApprovalIdDraft || "",
+                    placeholder: "t.ex. 00000000-0000-0000-0000-000000000000",
+                    autocomplete: "off",
+                  },
+                  onInput: (event) => onVakaApprovalIdChange?.(event.target.value),
+                }),
+              ],
+            })
+          : createElement("div", {
+              className: "admin-section-desc",
+              text: "Bokningsobjekt från VAKA visas tillsammans med lokala objekt för boende och administratörer.",
+            }),
+      ].filter(Boolean),
+    }),
+  });
+
   const bookingScreensSection = BookingScreensSection({
     bookingScreens,
     orderModalOpen: orderScreensModalOpen,
@@ -189,7 +252,7 @@ export const AdminDashboard = ({
       }),
       createElement("div", {
         className: "admin-grid",
-        children: [userSection, bookingSection, bookingScreensSection, reportsSection],
+        children: [userSection, bookingSection, bookingScreensSection, vakaSection, reportsSection],
       }),
       modal,
       importModal,

@@ -19,8 +19,9 @@ export const BookingCalendarModal = ({ isOpen, booking, isKioskMode, isMobile = 
         resource: booking.serviceName || "-",
         date: `${booking.dayLabel || ""} ${booking.dateLabel || ""}`.trim() || "-",
         time: booking.timeLabel || "-",
-        duration: "-",
-        price: "-",
+        // Prefer provider-supplied labels (VAKA sets duration/billing); avoid GUI special-cases.
+        duration: booking.durationLabel || booking.duration || "-",
+        price: booking.billingLabel || booking.price || "-",
         bookingMessage: booking.bookingMessage || "",
       }
     : null;

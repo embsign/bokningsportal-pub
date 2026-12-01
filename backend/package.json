@@ -6,7 +6,7 @@
     "dev": "wrangler --cwd .. pages dev frontend/dist --port 8787 --persist-to ./.wrangler/state",
     "dev:remote": "wrangler --cwd .. pages dev frontend/dist --port 8787 --persist-to ./.wrangler/state",
     "dev:with-frontend-build": "npm --prefix ../frontend run build && npm run dev",
-    "db:local": "wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/migrations/001_initial_schema.sql && wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/migrations/002_tenant_last_changed.sql && wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/migrations/003_booking_object_info_and_daily_prices.sql && wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/seed.sql",
+    "db:local": "wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/migrations/001_initial_schema.sql && wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/migrations/002_tenant_last_changed.sql && wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/migrations/003_booking_object_info_and_daily_prices.sql && wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/migrations/004_vaka_integration.sql && wrangler d1 execute booking-prod --local --persist-to ../.wrangler/state --config ../wrangler.toml --file ../db/seed.sql",
     "db:local:reset": "rm -rf ../.wrangler/state/v3/d1 && npm run db:local"
   },
   "devDependencies": {

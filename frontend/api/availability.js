@@ -29,10 +29,11 @@ export const getWeekStart = (baseDate) => {
   return date;
 };
 
-export const getMonthAvailability = async (bookingObjectId, year, monthIndex) => {
+export const getMonthAvailability = async (bookingObjectId, year, monthIndex, { skipEtag = false } = {}) => {
   const month = `${year}-${pad(monthIndex + 1)}`;
   const { days } = await apiRequest(
-    `/availability/month?booking_object_id=${encodeURIComponent(bookingObjectId)}&month=${month}`
+    `/availability/month?booking_object_id=${encodeURIComponent(bookingObjectId)}&month=${month}`,
+    skipEtag ? { skipEtag: true } : undefined
   );
   const byDate = new Map(
     days.map((day) => [
@@ -74,10 +75,11 @@ export const getMonthAvailability = async (bookingObjectId, year, monthIndex) =>
   return calendarDays;
 };
 
-export const getWeekAvailability = async (bookingObjectId, weekStart) => {
+export const getWeekAvailability = async (bookingObjectId, weekStart, { skipEtag = false } = {}) => {
   const weekStartStr = formatWeekStartLocalString(weekStart);
   const { days } = await apiRequest(
-    `/availability/week?booking_object_id=${encodeURIComponent(bookingObjectId)}&week_start=${weekStartStr}`
+    `/availability/week?booking_object_id=${encodeURIComponent(bookingObjectId)}&week_start=${weekStartStr}`,
+    skipEtag ? { skipEtag: true } : undefined
   );
 
   return days.map((day, index) => {
@@ -86,18 +88,23 @@ export const getWeekAvailability = async (bookingObjectId, weekStart) => {
       id: day.date,
       label: `${dayNames[index]} ${date.getDate()}/${date.getMonth() + 1}`,
       date,
-      slots: day.slots.map((slot) => ({
-        id: slot.id,
-        label: slot.label,
-        status: slot.status,
-        priceText: slot.price_cents ? `${Math.round(slot.price_cents / 100)} kr` : "",
-        startTime: `${day.date}T${slot.label.split("-")[0]}:00.000Z`,
-        endTime: `${day.date}T${slot.label.split("-")[1]}:00.000Z`,
-        date,
-        bookingId: slot.booking_id || null,
-        bookedByApartmentId: slot.booked_by_apartment_id || null,
-        blockId: slot.block_id || null,
-      })),
+      slots: day.slots.map((slot) => {
+        const labelStart = String(slot.label || "").split("-")[0];
+        const labelEndRaw = String(slot.label || "").split("-")[1] || "";
+        const labelEnd = labelEndRaw.replace(/\(\+\)$/, "");
+        return {
+          id: slot.id,
+          label: slot.label,
+          status: slot.status,
+          priceText: slot.price_cents ? `${Math.round(slot.price_cents / 100)} kr` : "",
+          startTime: slot.start_time || `${day.date}T${labelStart}:00.000Z`,
+          endTime: slot.end_time || `${day.date}T${labelEnd}:00.000Z`,
+          date,
+          bookingId: slot.booking_id || null,
+          bookedByApartmentId: slot.booked_by_apartment_id || null,
+          blockId: slot.block_id || null,
+        };
+      }),
     };
   });
 };

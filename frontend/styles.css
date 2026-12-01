@@ -1713,6 +1713,25 @@ body {
   white-space: pre-wrap;
 }
 
+.booking-info-highlight .booking-info-link {
+  color: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.booking-warning-box {
+  border: 1px solid #b45309;
+  background: #fffbeb;
+  color: #92400e;
+  border-radius: 12px;
+  padding: 14px 16px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  text-align: left;
+}
+
 .footer-nav {
   padding: 20px 24px;
   display: flex;

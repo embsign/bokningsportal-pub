@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { createElement } from "../hooks/dom.js";
+import { bookingInfoHighlight } from "../utils/linkify.js";
 
 export const BookingSummary = ({ summary }) => {
   if (!summary) {
@@ -28,12 +29,7 @@ export const BookingSummary = ({ summary }) => {
           ],
         })
       ),
-      summary.bookingMessage
-        ? createElement("div", {
-            className: "booking-info-highlight",
-            text: summary.bookingMessage,
-          })
-        : null,
+      bookingInfoHighlight(summary.bookingMessage),
     ].filter(Boolean),
   });
 };

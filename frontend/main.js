@@ -478,6 +478,9 @@ if (routePath.startsWith("/admin/")) {
     deleteBookingScreen,
     getAdminUserLoginQr,
     rotateAdminUserLoginQr,
+    getVakaIntegration,
+    connectVakaIntegration,
+    disconnectVakaIntegration,
     } = adminApiModule;
 
   const buildRegexEffect = (samples, regexSource) => {
@@ -572,6 +575,10 @@ if (routePath.startsWith("/admin/")) {
     reportMonth: "",
     reportBookingObjectId: "",
     bookingScreens: [],
+    vakaIntegration: null,
+    vakaApprovalIdDraft: "",
+    vakaBusy: false,
+    vakaError: "",
     orderScreensModalOpen: false,
     pairScreenModalOpen: false,
     editScreenModalOpen: false,
@@ -789,13 +796,22 @@ if (routePath.startsWith("/admin/")) {
 
   const loadAdminData = async () => {
     try {
-      const [bookingObjectsData, bookingGroupsData, usersData, rulesData, accessGroupsData, bookingScreensData] = await Promise.all([
+      const [
+        bookingObjectsData,
+        bookingGroupsData,
+        usersData,
+        rulesData,
+        accessGroupsData,
+        bookingScreensData,
+        vakaIntegrationData,
+      ] = await Promise.all([
         getBookingObjects(),
         getBookingGroups(),
         getUsers(),
         getImportRules(),
         getAccessGroups(),
         getBookingScreens(),
+        getVakaIntegration().catch(() => null),
       ]);
       const rules = rulesData?.rules || null;
       adminStore.setState({
@@ -815,6 +831,8 @@ if (routePath.startsWith("/admin/")) {
         groupSeparator: rules?.group_separator,
         adminGroups: rules?.admin_groups ? rules.admin_groups.split("|").filter(Boolean) : [],
         bookingScreens: bookingScreensData,
+        vakaIntegration: vakaIntegrationData,
+        vakaError: "",
       });
     } catch (error) {
       if (error.status === 403) {
@@ -1511,6 +1529,54 @@ if (routePath.startsWith("/admin/")) {
         userListError: state.userListError,
         bookingObjects: state.bookingObjects,
         bookingScreens: state.bookingScreens,
+        vakaIntegration: state.vakaIntegration,
+        vakaApprovalIdDraft: state.vakaApprovalIdDraft,
+        vakaBusy: state.vakaBusy,
+        vakaError: state.vakaError,
+        onVakaApprovalIdChange: (value) => adminStore.setState({ vakaApprovalIdDraft: value, vakaError: "" }),
+        onVakaConnect: async () => {
+          const approvalId = String(adminStore.getState().vakaApprovalIdDraft || "").trim();
+          if (!approvalId) {
+            adminStore.setState({ vakaError: "Ange godkännande-ID från VAKA Online." });
+            return;
+          }
+          adminStore.setState({ vakaBusy: true, vakaError: "" });
+          try {
+            const connected = await connectVakaIntegration(approvalId);
+            adminStore.setState({
+              vakaIntegration: connected,
+              vakaBusy: false,
+              vakaApprovalIdDraft: "",
+              vakaError: "",
+            });
+          } catch (error) {
+            const detail = error?.detail || "";
+            const message =
+              detail === "pending_not_found"
+                ? "Ingen väntande VAKA-anslutning hittades för det godkännande-ID:t. Aktivera appen i VAKA Online först och vänta tills webhooken lyckats."
+                : detail === "organisation_already_connected"
+                  ? "Organisationsnumret för den anslutningen är redan kopplat till en annan förening."
+                  : detail === "approval_already_connected"
+                    ? "Godkännande-ID:t är redan kopplat till en annan förening."
+                    : "Kunde inte ansluta VAKA. Kontrollera godkännande-ID:t.";
+            adminStore.setState({ vakaBusy: false, vakaError: message });
+          }
+        },
+        onVakaDisconnect: async () => {
+          if (!window.confirm("Koppla från VAKA Online för denna förening?")) {
+            return;
+          }
+          adminStore.setState({ vakaBusy: true, vakaError: "" });
+          try {
+            await disconnectVakaIntegration();
+            adminStore.setState({
+              vakaIntegration: { connected: false, status: "disabled" },
+              vakaBusy: false,
+            });
+          } catch {
+            adminStore.setState({ vakaBusy: false, vakaError: "Kunde inte koppla från." });
+          }
+        },
         onAdd: () => openModal("add"),
         onCopy: (item) => openModal("copy", item),
         onEdit: (item) => openModal("edit", item),
@@ -2117,6 +2183,7 @@ const store = createStore({
   bookingCalendarModalOpen: false,
   selectedOverviewBooking: null,
   cancelledDayIds: [],
+  mineDayIds: [],
   cancelledSlotIds: [],
   qrWarningOpen: false,
   qrGenerating: false,
@@ -2292,20 +2359,67 @@ const normalizeClockTime = (value) => (/^\d{2}:\d{2}$/.test(value || "") ? value
 const getFullDayTimeLabel = (service) =>
   `${normalizeClockTime(service?.fullDayStartTime)}-${normalizeClockTime(service?.fullDayEndTime)}`;
 
+const zonedWallTimeToUtc = (year, monthIndex, day, hour, minute, timeZone = "Europe/Stockholm") => {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  let utcMs = Date.UTC(year, monthIndex, day, hour, minute, 0, 0);
+  for (let i = 0; i < 4; i += 1) {
+    const parts = formatter.formatToParts(new Date(utcMs));
+    const get = (type) => Number(parts.find((part) => part.type === type)?.value || "0");
+    const hourPart = get("hour") % 24;
+    const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), hourPart, get("minute"), get("second"));
+    const desired = Date.UTC(year, monthIndex, day, hour, minute, 0);
+    const delta = desired - asUtc;
+    if (delta === 0) break;
+    utcMs += delta;
+  }
+  return new Date(utcMs);
+};
+
 const buildFullDayDateRange = (date, service) => {
   const startTime = normalizeClockTime(service?.fullDayStartTime);
   const endTime = normalizeClockTime(service?.fullDayEndTime);
   const [startHour, startMinute] = startTime.split(":").map(Number);
   const [endHour, endMinute] = endTime.split(":").map(Number);
-  const start = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), startHour, startMinute, 0, 0));
-  const end = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), endHour, endMinute, 0, 0));
-  if (endHour < startHour || (endHour === startHour && endMinute <= startMinute)) {
-    end.setUTCDate(end.getUTCDate() + 1);
+  const year = date.getFullYear();
+  const monthIndex = date.getMonth();
+  const day = date.getDate();
+  // VAKA schedules use local wall clock (Sweden); local objects keep UTC wall-clock semantics.
+  const useStockholm = (service?.source || "local") === "vaka";
+  const start = useStockholm
+    ? zonedWallTimeToUtc(year, monthIndex, day, startHour, startMinute)
+    : new Date(Date.UTC(year, monthIndex, day, startHour, startMinute, 0, 0));
+  let end = useStockholm
+    ? zonedWallTimeToUtc(year, monthIndex, day, endHour, endMinute)
+    : new Date(Date.UTC(year, monthIndex, day, endHour, endMinute, 0, 0));
+  if (end.getTime() <= start.getTime()) {
+    end = useStockholm
+      ? zonedWallTimeToUtc(year, monthIndex, day + 1, endHour, endMinute)
+      : new Date(Date.UTC(year, monthIndex, day + 1, endHour, endMinute, 0, 0));
   }
   return {
     startTime: start.toISOString(),
     endTime: end.toISOString(),
   };
+};
+
+const billingLabelForService = (service) => {
+  if ((service?.source || "local") === "vaka") {
+    return "Hanteras av Axema";
+  }
+  const raw = String(service?.priceText || "").trim();
+  if (!raw) {
+    return "Ingen debitering";
+  }
+  return raw.replace(/^Debiteras:\s*/, "");
 };
 
 const buildCancelBooking = ({
@@ -2316,6 +2430,10 @@ const buildCancelBooking = ({
   sourceId,
   bookingId = null,
   cancelType = "booking",
+  durationLabel = "",
+  billingLabel = "",
+  startTime = "",
+  endTime = "",
 }) => ({
   id: sourceId,
   bookingId,
@@ -2325,8 +2443,47 @@ const buildCancelBooking = ({
   dateLabel: formatDateLabel(date),
   timeLabel,
   bookingMessage,
+  durationLabel,
+  billingLabel,
+  startTime,
+  endTime,
   status: "mine",
 });
+
+/** Prefer live booking labels (VAKA duration/billing); fall back to selected service. */
+const buildCalendarModalBooking = ({
+  date,
+  timeLabel,
+  service,
+  sourceId,
+  bookingId = null,
+  bookings = [],
+}) => {
+  const dateLabel = formatDateLabel(date);
+  const matched =
+    (bookingId && (bookings || []).find((booking) => booking.id === bookingId || booking.bookingId === bookingId)) ||
+    (bookings || []).find(
+      (booking) =>
+        booking.bookingObjectId === service?.id &&
+        booking.dateLabel === dateLabel &&
+        (!timeLabel || !booking.timeLabel || booking.timeLabel === timeLabel)
+    ) ||
+    null;
+
+  return buildCancelBooking({
+    date,
+    timeLabel: timeLabel || matched?.timeLabel || "",
+    serviceName: service?.name || matched?.serviceName || "",
+    bookingMessage:
+      matched?.bookingMessage || service?.bookingConfirmationMessage || "",
+    sourceId,
+    bookingId: matched?.id || bookingId || null,
+    durationLabel: matched?.durationLabel || service?.duration || "",
+    billingLabel: matched?.billingLabel || billingLabelForService(service),
+    startTime: matched?.startTime || "",
+    endTime: matched?.endTime || "",
+  });
+};
 
 const getServicePriceForDate = (service, date) => {
   if (!service || !date) {
@@ -2483,6 +2640,9 @@ const applyBootstrapData = (bootstrap) => {
         nextAvailableRaw: service.next_available_start || service.next_available || "",
         nextAvailable: formatNextAvailableLabel(service.next_available, service.booking_type),
         priceText: (() => {
+          if ((service.source || "local") === "vaka") {
+            return "Hanteras av Axema";
+          }
           const dailyCents = [
             Number(service.price_monday_cents ?? service.price_weekday_cents ?? 0),
             Number(service.price_tuesday_cents ?? service.price_weekday_cents ?? 0),
@@ -2519,6 +2679,12 @@ const applyBootstrapData = (bootstrap) => {
         priceFriday: Number(service.price_friday_cents ?? service.price_weekday_cents ?? 0),
         priceSaturday: Number(service.price_saturday_cents ?? service.price_weekend_cents ?? 0),
         priceSunday: Number(service.price_sunday_cents ?? service.price_weekend_cents ?? 0),
+        source: service.source || "local",
+        capabilities: {
+          canBlock: service.capabilities?.canBlock !== false,
+          canUnblock: service.capabilities?.canUnblock !== false,
+          awaitWriteConfirmation: service.capabilities?.awaitWriteConfirmation === true,
+        },
       }))
     : [];
 
@@ -2527,6 +2693,7 @@ const applyBootstrapData = (bootstrap) => {
         const date = new Date(booking.date);
         return {
           id: booking.id,
+          source: booking.source || "local",
           bookingObjectId: booking.booking_object_id,
           groupId: booking.booking_group_id || "",
           startTime: booking.start_time || "",
@@ -2539,6 +2706,8 @@ const applyBootstrapData = (bootstrap) => {
             .replace(/^./, (char) => char.toUpperCase()),
           dateLabel: `${date.getDate()}/${date.getMonth() + 1}`,
           timeLabel: booking.time_label,
+          durationLabel: booking.duration_label || "",
+          billingLabel: booking.billing_label || "",
           status: booking.status,
         };
       })
@@ -2637,25 +2806,60 @@ const showExistingPersonalQrLink = () => {
   });
 };
 
-const loadMonthAvailability = async (service, year, monthIndex) => {
+const padDayPart = (value) => String(value).padStart(2, "0");
+
+/** Calendar day id (YYYY-MM-DD) from a selected day or overview booking. */
+const calendarDayIdFromBooking = (booking) => {
+  if (!booking) return null;
+  if (typeof booking.id === "string" && /^\d{4}-\d{2}-\d{2}$/.test(booking.id)) {
+    return booking.id;
+  }
+  const raw = booking.date || booking.startTime;
+  if (!raw) return null;
+  const date = raw instanceof Date ? raw : new Date(raw);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${date.getFullYear()}-${padDayPart(date.getMonth() + 1)}-${padDayPart(date.getDate())}`;
+};
+
+const applyLocalDayStatusPatches = (days, { mineDayIds = [], cancelledDayIds = [] } = {}) =>
+  (days || []).map((day) => {
+    // mine wins over cancelled so a re-book after cancel stays yellow.
+    if (mineDayIds.includes(day.id)) {
+      return { ...day, status: "mine" };
+    }
+    if (cancelledDayIds.includes(day.id)) {
+      return { ...day, status: "available", bookingId: null };
+    }
+    return day;
+  });
+
+const loadMonthAvailability = async (service, year, monthIndex, { skipEtag = false } = {}) => {
   const key = `${service.id}-${year}-${monthIndex}`;
   store.setState((prev) => ({
     availabilityLoading: true,
     availabilityMonthRequestKey: key,
-    uiStates: { ...prev.uiStates, date: "loading" },
+    // Keep showing the previous month while refreshing so optimistic "mine" days do not flash away.
+    uiStates: {
+      ...prev.uiStates,
+      date: prev.availabilityMonthKey === key && prev.availabilityMonth?.length ? prev.uiStates.date : "loading",
+    },
   }));
   try {
-    const days = await getMonthAvailability(service.id, year, monthIndex);
+    const days = await getMonthAvailability(service.id, year, monthIndex, { skipEtag });
     store.setState((prev) => {
       if (prev.availabilityMonthRequestKey !== key) {
         return {};
       }
+      const patchedDays = applyLocalDayStatusPatches(days, {
+        mineDayIds: prev.mineDayIds,
+        cancelledDayIds: prev.cancelledDayIds,
+      });
       return {
         availabilityMonthKey: key,
         availabilityMonthRequestKey: null,
-        availabilityMonth: days,
+        availabilityMonth: patchedDays,
         availabilityLoading: false,
-        uiStates: { ...prev.uiStates, date: days.length ? "normal" : "empty" },
+        uiStates: { ...prev.uiStates, date: patchedDays.length ? "normal" : "empty" },
       };
     });
   } catch (error) {
@@ -2672,7 +2876,20 @@ const loadMonthAvailability = async (service, year, monthIndex) => {
   }
 };
 
-const loadWeekAvailability = async (service, weekStart) => {
+const refreshSelectedServiceAvailability = async ({ skipEtag = true } = {}) => {
+  const current = store.getState();
+  const service = current.selectedService;
+  if (!service) return;
+  if (service.bookingType === "full-day") {
+    const { year, monthIndex } = current.monthCursor;
+    // Do not clear availabilityMonthKey — that made step-2 render an empty calendar during refetch.
+    await loadMonthAvailability(service, year, monthIndex, { skipEtag });
+    return;
+  }
+  await loadWeekAvailability(service, current.weekCursor, { skipEtag });
+};
+
+const loadWeekAvailability = async (service, weekStart, { skipEtag = false } = {}) => {
   const key = weekAvailabilityStateKey(service.id, weekStart);
   store.setState((prev) => ({
     availabilityLoading: true,
@@ -2684,7 +2901,7 @@ const loadWeekAvailability = async (service, weekStart) => {
     uiStates: { ...prev.uiStates, time: "loading" },
   }));
   try {
-    const days = await getWeekAvailability(service.id, weekStart);
+    const days = await getWeekAvailability(service.id, weekStart, { skipEtag });
     store.setState((prev) => {
       if (prev.availabilityWeekRequestKey !== key) {
         return {};
@@ -2907,15 +3124,23 @@ const loadWeekAvailability = async (service, weekStart) => {
       };
     }
     const days = (isMonthDataCurrent ? state.availabilityMonth || [] : []).map((day) => {
-      const statusPatchedDay = state.cancelledDayIds.includes(day.id) ? { ...day, status: "available" } : day;
+      // Prefer mine over cancelled so re-booking the same day after cancel turns yellow again.
+      let statusPatchedDay = day;
+      if (state.mineDayIds.includes(day.id)) {
+        statusPatchedDay = { ...day, status: "mine" };
+      } else if (state.cancelledDayIds.includes(day.id)) {
+        statusPatchedDay = { ...day, status: "available", bookingId: null };
+      }
       if (statusPatchedDay.status === "outside") {
         return statusPatchedDay;
       }
       const priceCents = getServicePriceForDate(state.selectedService, statusPatchedDay.date);
+      const externalBilling =
+        (state.selectedService?.source || "local") === "vaka" ? "Hanteras av Axema" : "";
       return {
         ...statusPatchedDay,
         bookedByApartmentId: isAdminUser ? statusPatchedDay.bookedByApartmentId || null : null,
-        priceText: priceCents > 0 ? `${Math.round(priceCents / 100)} kr` : "",
+        priceText: externalBilling || (priceCents > 0 ? `${Math.round(priceCents / 100)} kr` : ""),
       };
     });
     const visibleDays = isMobile
@@ -2934,13 +3159,13 @@ const loadWeekAvailability = async (service, weekStart) => {
         if (day.status === "mine") {
           store.setState({
             bookingCalendarModalOpen: true,
-            selectedOverviewBooking: buildCancelBooking({
+            selectedOverviewBooking: buildCalendarModalBooking({
               date: day.date,
               timeLabel: getFullDayTimeLabel(state.selectedService),
-              serviceName: state.selectedService?.name,
-              bookingMessage: state.selectedService?.bookingConfirmationMessage || "",
+              service: state.selectedService,
               sourceId: day.id,
               bookingId: day.bookingId || null,
+              bookings: state.bookings,
             }),
           });
           return;
@@ -3005,16 +3230,20 @@ const loadWeekAvailability = async (service, weekStart) => {
         if (bookingId) {
           await cancelBooking(bookingId);
         }
-        const bookingsData = await getCurrentBookings();
+        const bookingsData = await getCurrentBookings({ skipEtag: true });
+        const cancelledId = calendarDayIdFromBooking(selectedBooking);
         store.setState({
-          cancelledDayIds: [...store.getState().cancelledDayIds, selectedBooking?.id].filter(Boolean),
+          cancelledDayIds: [...store.getState().cancelledDayIds, cancelledId].filter(Boolean),
+          mineDayIds: cancelledId
+            ? store.getState().mineDayIds.filter((id) => id !== cancelledId)
+            : store.getState().mineDayIds,
           bookings: bookingsData.filter(isBookingCurrentOrFuture),
           bookingCalendarModalOpen: false,
           selectedOverviewBooking: null,
           cancelModalOpen: false,
           cancelBooking: null,
         });
-        loadMonthAvailability(state.selectedService, year, monthIndex);
+        await refreshSelectedServiceAvailability();
       },
       onConfirmCancel: async () => {
         const target = store.getState().cancelBooking;
@@ -3022,16 +3251,20 @@ const loadWeekAvailability = async (service, weekStart) => {
         if (bookingId) {
           await cancelBooking(bookingId);
         }
-        const bookingsData = await getCurrentBookings();
+        const bookingsData = await getCurrentBookings({ skipEtag: true });
+        const cancelledId = calendarDayIdFromBooking(store.getState().cancelBooking || target);
         store.setState({
-          cancelledDayIds: [...store.getState().cancelledDayIds, store.getState().cancelBooking?.id].filter(Boolean),
+          cancelledDayIds: [...store.getState().cancelledDayIds, cancelledId].filter(Boolean),
+          mineDayIds: cancelledId
+            ? store.getState().mineDayIds.filter((id) => id !== cancelledId)
+            : store.getState().mineDayIds,
           bookings: bookingsData.filter(isBookingCurrentOrFuture),
           cancelModalOpen: false,
           cancelBooking: null,
           bookingCalendarModalOpen: false,
           selectedOverviewBooking: null,
         });
-        loadMonthAvailability(state.selectedService, year, monthIndex);
+        await refreshSelectedServiceAvailability();
       },
       isKioskMode: isKioskRoute,
       isMobile,
@@ -3082,13 +3315,13 @@ const loadWeekAvailability = async (service, weekStart) => {
         if (slot.status === "mine") {
           store.setState({
             bookingCalendarModalOpen: true,
-            selectedOverviewBooking: buildCancelBooking({
+            selectedOverviewBooking: buildCalendarModalBooking({
               date: slot.date,
               timeLabel: slot.label,
-              serviceName: state.selectedService?.name,
-              bookingMessage: state.selectedService?.bookingConfirmationMessage || "",
+              service: state.selectedService,
               sourceId: slot.id,
               bookingId: slot.bookingId || null,
+              bookings: state.bookings,
             }),
           });
           return;
@@ -3157,7 +3390,7 @@ const loadWeekAvailability = async (service, weekStart) => {
         if (bookingId) {
           await cancelBooking(bookingId);
         }
-        const bookingsData = await getCurrentBookings();
+        const bookingsData = await getCurrentBookings({ skipEtag: true });
         store.setState({
           cancelledSlotIds: [...store.getState().cancelledSlotIds, selectedBooking?.id].filter(Boolean),
           bookings: bookingsData.filter(isBookingCurrentOrFuture),
@@ -3166,7 +3399,7 @@ const loadWeekAvailability = async (service, weekStart) => {
           cancelModalOpen: false,
           cancelBooking: null,
         });
-        loadWeekAvailability(state.selectedService, state.weekCursor);
+        await refreshSelectedServiceAvailability();
       },
       onConfirmCancel: async () => {
         const target = store.getState().cancelBooking;
@@ -3174,7 +3407,7 @@ const loadWeekAvailability = async (service, weekStart) => {
         if (bookingId) {
           await cancelBooking(bookingId);
         }
-        const bookingsData = await getCurrentBookings();
+        const bookingsData = await getCurrentBookings({ skipEtag: true });
         store.setState({
           cancelledSlotIds: [...store.getState().cancelledSlotIds, store.getState().cancelBooking?.id].filter(Boolean),
           bookings: bookingsData.filter(isBookingCurrentOrFuture),
@@ -3183,7 +3416,7 @@ const loadWeekAvailability = async (service, weekStart) => {
           bookingCalendarModalOpen: false,
           selectedOverviewBooking: null,
         });
-        loadWeekAvailability(state.selectedService, state.weekCursor);
+        await refreshSelectedServiceAvailability();
       },
       isKioskMode: isKioskRoute,
       isMobile,
@@ -3225,7 +3458,7 @@ const loadWeekAvailability = async (service, weekStart) => {
           bookingErrorDetail: "",
           uiStates: { ...prev.uiStates, confirmation: "normal" },
         })),
-      onAcknowledge: () =>
+      onAcknowledge: async () => {
         store.setState({
           step: 2,
           confirmed: false,
@@ -3234,7 +3467,9 @@ const loadWeekAvailability = async (service, weekStart) => {
           confirmationCalendarEvent: null,
           confirmationBookingId: null,
           uiStates: { ...store.getState().uiStates, confirmation: "normal" },
-        }),
+        });
+        await refreshSelectedServiceAvailability();
+      },
       onConfirm: async () => {
         if (!summary || maxBookingsBlockedByClient || adminTargetMissing) {
           return;
@@ -3242,6 +3477,7 @@ const loadWeekAvailability = async (service, weekStart) => {
         store.setState((prev) => ({ uiStates: { ...prev.uiStates, confirmation: "loading" } }));
         try {
           const currentState = store.getState();
+          const canBlock = currentState.selectedService?.capabilities?.canBlock !== false;
           const bookingRange = buildBookingRangeForState(currentState);
           if (!bookingRange) {
             store.setState((prev) => ({
@@ -3250,11 +3486,20 @@ const loadWeekAvailability = async (service, weekStart) => {
             }));
             return;
           }
+          const wantBlock = isAdminUser && currentState.adminBookingAction === "block";
+          if (wantBlock && !canBlock) {
+            store.setState((prev) => ({
+              confirmed: false,
+              bookingErrorDetail: "block_not_supported",
+              uiStates: { ...prev.uiStates, confirmation: "error" },
+            }));
+            return;
+          }
           const bookingResult = await createBooking({
             booking_object_id: currentState.selectedService.id,
             start_time: bookingRange.startTime,
             end_time: bookingRange.endTime,
-            action: isAdminUser && currentState.adminBookingAction === "block" ? "block" : "book",
+            action: wantBlock ? "block" : "book",
             booking_for_user_id:
               isAdminUser && currentState.adminBookingAction === "other"
                 ? currentState.adminBookingForUserId
@@ -3262,33 +3507,51 @@ const loadWeekAvailability = async (service, weekStart) => {
           });
           const shouldMarkAsMine = !(isAdminUser && currentState.adminBookingAction !== "self");
           const calendarEventData = buildConfirmationCalendarEvent(currentState, bookingRange);
+          const bookedDayId =
+            currentState.selectedDate?.id ||
+            calendarDayIdFromBooking({ date: currentState.selectedDate?.date }) ||
+            null;
+          const bookedSlotId = currentState.selectedSlot?.id || null;
           store.setState((prev) => ({
             confirmed: true,
             confirmationCalendarEvent: calendarEventData,
             confirmationBookingId: bookingResult?.booking_id || null,
+            // Re-booking after cancel: drop cancelled patch so the day can become mine again.
+            cancelledDayIds:
+              bookedDayId && shouldMarkAsMine
+                ? prev.cancelledDayIds.filter((id) => id !== bookedDayId)
+                : prev.cancelledDayIds,
+            cancelledSlotIds:
+              bookedSlotId && shouldMarkAsMine
+                ? prev.cancelledSlotIds.filter((id) => id !== bookedSlotId)
+                : prev.cancelledSlotIds,
+            mineDayIds:
+              prev.selectedService?.bookingType === "full-day" && shouldMarkAsMine && bookedDayId
+                ? [...prev.mineDayIds.filter((id) => id !== bookedDayId), bookedDayId]
+                : prev.mineDayIds,
             availabilityMonth:
               prev.selectedService?.bookingType === "full-day" && shouldMarkAsMine
-                ? markMonthDayAsMine(prev.availabilityMonth, prev.selectedDate?.id)
+                ? markMonthDayAsMine(prev.availabilityMonth, bookedDayId).map((day) =>
+                    day.id === bookedDayId && bookingResult?.booking_id
+                      ? { ...day, bookingId: bookingResult.booking_id }
+                      : day
+                  )
                 : prev.availabilityMonth,
             availabilityWeek:
               prev.selectedService?.bookingType === "full-day" || !shouldMarkAsMine
                 ? prev.availabilityWeek
-                : markWeekSlotAsMine(prev.availabilityWeek, prev.selectedSlot?.id),
+                : markWeekSlotAsMine(prev.availabilityWeek, bookedSlotId),
             uiStates: { ...prev.uiStates, confirmation: "normal" },
           }));
           try {
-            const bookingsData = await getCurrentBookings();
+            const bookingsData = await getCurrentBookings({ skipEtag: true });
             store.setState({
               bookings: bookingsData.filter(isBookingCurrentOrFuture),
             });
           } catch (refreshError) {
             console.error("Kunde inte uppdatera aktuella bokningar efter bokning.", refreshError);
           }
-          if (currentState.selectedService?.bookingType === "full-day") {
-            loadMonthAvailability(currentState.selectedService, currentState.monthCursor.year, currentState.monthCursor.monthIndex);
-          } else if (currentState.selectedService) {
-            loadWeekAvailability(currentState.selectedService, currentState.weekCursor);
-          }
+          // Keep optimistic calendar state here; force-refresh when user returns via OK.
         } catch (error) {
           store.setState((prev) => ({
             confirmed: false,
@@ -3316,6 +3579,8 @@ const loadWeekAvailability = async (service, weekStart) => {
         }),
       onChangeBookingForUserId: (value) => store.setState({ adminBookingForUserId: value }),
       confirmDisabled: !summary || maxBookingsBlockedByClient || adminTargetMissing,
+      canBlock: state.selectedService?.capabilities?.canBlock !== false,
+      awaitingExternalConfirm: Boolean(state.selectedService?.capabilities?.awaitWriteConfirmation),
     });
 
     footer = null;

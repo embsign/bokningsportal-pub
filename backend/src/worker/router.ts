@@ -20,6 +20,27 @@ import { createAccessGroup, listAccessGroups } from "./utils/accessGroups.js";
 import { batchGetScreenLastSeen, recordScreenLastSeen } from "./screenPresence.js";
 import { buildKioskScreenInstructions } from "./kioskInstructions.js";
 import { getScreenByTokenPollCached, invalidateKioskPollAuthCache } from "./kioskPollAuthCacheClient.js";
+import {
+  getProviderForObjectId,
+  listExternalCurrentBookings,
+  listExternalServicesForAuth,
+  vakaBookingProvider,
+} from "./bookingProviders/registry.js";
+import { handleVakaApiWebhook, handleVakaAppWebhook } from "./bookingProviders/vaka/subscription.js";
+import {
+  buildVakaApiWebhookUrl,
+  ensureReservationResultWebhook,
+  ensureReservationResultWebhookMemoized,
+  getApiWebhookReceipt,
+  listVakaApiWebhooks,
+  resolvePublicOrigin,
+} from "./bookingProviders/vaka/apiWebhooks.js";
+import {
+  claimPendingByApprovalId,
+  disableVakaIntegration,
+  getConnectedVakaIntegration,
+  getVakaIntegrationStatus,
+} from "./bookingProviders/vaka/db.js";
 
 const json = (data: unknown, init: ResponseInit = {}) => {
   const headers = new Headers(init.headers || undefined);
@@ -1345,8 +1366,20 @@ const buildServicesForAuth = async (db: D1Database, auth: { user: any; tenant: a
       max_bookings_limit: maxBookings.limit,
       max_bookings_scope: maxBookings.scope,
       max_bookings_reached: maxBookingsReached,
+      source: "local",
+      capabilities: {
+        canBlock: true,
+        canUnblock: true,
+        awaitWriteConfirmation: false,
+      },
       };
     });
+};
+
+const buildAllServicesForAuth = async (env: Env, auth: { user: any; tenant: any }) => {
+  const local = await buildServicesForAuth(env.DB, auth, env);
+  const external = await listExternalServicesForAuth(env, auth);
+  return [...local, ...external];
 };
 
 const getCurrentBookingsForUser = async (
@@ -1369,6 +1402,7 @@ const getCurrentBookingsForUser = async (
     .all();
   const bookingRows = rows.results.map((row: any) => ({
     id: row.id,
+    source: "local",
     service_name: row.booking_object_name,
     booking_confirmation_message: row.booking_confirmation_message || "",
     booking_object_id: row.booking_object_id,
@@ -1393,6 +1427,7 @@ const getCurrentBookingsForUser = async (
     .all();
   const blockedRows = blockRows.results.map((row: any) => ({
     id: row.id,
+    source: "local",
     service_name: row.booking_object_name,
     booking_confirmation_message: "",
     booking_object_id: row.booking_object_id,
@@ -1574,6 +1609,8 @@ const buildWeekAvailability = async (db: D1Database, user: any, bookingObjectId:
         id: `${dateString}-${minuteOffset}`,
         label: `${start.toISOString().slice(11, 16)}-${end.toISOString().slice(11, 16)}`,
         status,
+        start_time: start.toISOString(),
+        end_time: end.toISOString(),
         price_cents: price,
         booking_id: overlap ? overlap.bookingId : null,
         booked_by_apartment_id: overlap ? overlap.bookedByApartmentId : null,
@@ -2246,17 +2283,40 @@ const handleSession = async (request: Request, env: Env) => {
   });
 };
 
+const mergeCurrentBookings = async (env: Env, auth: { user: any; tenant: any }) => {
+  let local: any[] = [];
+  try {
+    local = await getCurrentBookingsForUser(
+      env.DB,
+      auth.user.id,
+      auth.tenant.id,
+      auth.user.is_admin === 1 || auth.user.is_account_owner === 1
+    );
+  } catch (err) {
+    console.error("getCurrentBookingsForUser failed", err);
+  }
+  let external: any[] = [];
+  try {
+    external = await listExternalCurrentBookings(env, auth, new Date().toISOString());
+  } catch (err) {
+    console.error("listExternalCurrentBookings failed", err);
+  }
+  return [...local, ...external].sort(
+    (a: any, b: any) => String(a.date).localeCompare(String(b.date)) || String(a.time_label).localeCompare(String(b.time_label))
+  );
+};
+
 const handleServices = async (request: Request, env: Env) => {
   const auth = await requireAuth(request, env);
   if ("error" in auth) return auth.error;
-  const services = await buildServicesForAuth(env.DB, auth, env);
+  const services = await buildAllServicesForAuth(env, auth);
   return withTenantConditionalJson(request, auth.tenant, { services });
 };
 
 const handleCurrentBookings = async (request: Request, env: Env) => {
   const auth = await requireAuth(request, env);
   if ("error" in auth) return auth.error;
-  const bookings = await getCurrentBookingsForUser(env.DB, auth.user.id, auth.tenant.id, auth.user.is_admin === 1);
+  const bookings = await mergeCurrentBookings(env, auth);
   return withTenantConditionalJson(request, auth.tenant, { bookings });
 };
 
@@ -2267,8 +2327,8 @@ const handleBootstrap = async (request: Request, env: Env) => {
     return errorResponse(401, "setup_incomplete");
   }
   const [services, bookings] = await Promise.all([
-    buildServicesForAuth(env.DB, auth, env),
-    getCurrentBookingsForUser(env.DB, auth.user.id, auth.tenant.id, auth.user.is_admin === 1),
+    buildAllServicesForAuth(env, auth),
+    mergeCurrentBookings(env, auth),
   ]);
   return withTenantConditionalJson(request, auth.tenant, {
     tenant: { id: auth.tenant.id, name: auth.tenant.name },
@@ -2302,6 +2362,45 @@ const handleCreateBooking = async (request: Request, env: Env) => {
   if (bookingForUserId && auth.user.is_admin !== 1) {
     return errorResponse(403, "forbidden");
   }
+
+  const externalProvider = getProviderForObjectId(String(bookingObjectId));
+  if (externalProvider) {
+    try {
+      if (externalProvider.id === "vaka") {
+        const integration = await getConnectedVakaIntegration(env.DB, String(auth.tenant.id));
+        if (integration?.api_key) {
+          const apiWebhookUrl = buildVakaApiWebhookUrl(resolvePublicOrigin(request, env));
+          const ensured = await ensureReservationResultWebhookMemoized(
+            env,
+            String(auth.tenant.id),
+            integration.api_key,
+            apiWebhookUrl
+          );
+          if (!ensured.ok) {
+            console.warn("VAKA API webhook ensure failed before create", ensured.error);
+          }
+        }
+      }
+      const result = await externalProvider.createBooking(env, auth, {
+        bookingObjectId: String(bookingObjectId),
+        startTime: String(startTime),
+        endTime: String(endTime),
+        action: isBlockRequest ? "block" : "book",
+        bookingForUserId: bookingForUserId || undefined,
+        blockReason: String(body?.block_reason || "").trim() || undefined,
+      });
+      if ("error" in result) return result.error;
+      if (result.kind === "pending") {
+        return json(result, { status: 202 });
+      }
+      return json(result);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error("external createBooking failed", externalProvider.id, detail);
+      return errorResponse(502, `external_create_failed:${detail.slice(0, 300)}`);
+    }
+  }
+
   const bookingObject = await env.DB.prepare("SELECT * FROM booking_objects WHERE id = ?").bind(bookingObjectId).first();
   if (!bookingObject) return errorResponse(404, "not_found");
   if (String(bookingObject.tenant_id) !== String(auth.tenant.id)) {
@@ -2419,6 +2518,20 @@ const handleCreateBooking = async (request: Request, env: Env) => {
 const handleCancelBooking = async (request: Request, env: Env, bookingId: string) => {
   const auth = await requireAuth(request, env);
   if ("error" in auth) return auth.error;
+
+  const externalProvider = getProviderForObjectId(bookingId);
+  if (externalProvider) {
+    const result = await externalProvider.cancelBooking(env, auth, bookingId);
+    if (result === null) {
+      return errorResponse(404, "not_found");
+    }
+    if ("error" in result) return result.error;
+    if ("pending" in result && result.pending) {
+      return json({ kind: "pending", write_id: result.write_id, await_confirmation: true }, { status: 202 });
+    }
+    return new Response(null, { status: 204 });
+  }
+
   const booking = await env.DB.prepare("SELECT * FROM bookings WHERE id = ?").bind(bookingId).first();
   if (booking) {
     if (auth.user.is_admin !== 1 && booking.user_id !== auth.user.id) {
@@ -2507,6 +2620,18 @@ const handleAvailabilityMonth = async (request: Request, env: Env, url: URL) => 
   if (!bookingObjectId || !month) return errorResponse(400, "invalid_payload");
   await maybeDelayAvailability(env);
   const nowUtc = getUtcNowFromEnv(env);
+  const externalProvider = getProviderForObjectId(bookingObjectId);
+  if (externalProvider) {
+    try {
+      const days = await externalProvider.getMonthAvailability(env, auth, bookingObjectId, month, nowUtc);
+      if (!days) return errorResponse(404, "not_found");
+      return withTenantConditionalJson(request, auth.tenant, { days });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error("external month availability failed", detail);
+      return errorResponse(500, `availability_failed:${detail.slice(0, 300)}`);
+    }
+  }
   const days = await buildMonthAvailability(env.DB, auth.user, bookingObjectId, month, nowUtc);
   if (!days) return errorResponse(404, "not_found");
   return withTenantConditionalJson(request, auth.tenant, { days });
@@ -2520,9 +2645,142 @@ const handleAvailabilityWeek = async (request: Request, env: Env, url: URL) => {
   if (!bookingObjectId || !weekStart) return errorResponse(400, "invalid_payload");
   await maybeDelayAvailability(env);
   const nowUtc = getUtcNowFromEnv(env);
+  const externalProvider = getProviderForObjectId(bookingObjectId);
+  if (externalProvider) {
+    try {
+      const days = await externalProvider.getWeekAvailability(env, auth, bookingObjectId, weekStart, nowUtc);
+      if (!days) return errorResponse(404, "not_found");
+      return withTenantConditionalJson(request, auth.tenant, { days });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error("external week availability failed", detail);
+      return errorResponse(500, `availability_failed:${detail.slice(0, 300)}`);
+    }
+  }
   const days = await buildWeekAvailability(env.DB, auth.user, bookingObjectId, weekStart, nowUtc);
   if (!days) return errorResponse(404, "not_found");
   return withTenantConditionalJson(request, auth.tenant, { days });
+};
+
+const handleBookingWriteStatus = async (request: Request, env: Env, writeId: string) => {
+  const auth = await requireAuth(request, env);
+  if ("error" in auth) return auth.error;
+  if (!writeId) return errorResponse(400, "invalid_payload");
+  try {
+    const status = await vakaBookingProvider.getWriteStatus(env, auth, writeId);
+    if (!status) return errorResponse(404, "not_found");
+    // No ETag: clients poll pending→terminal; conditional caching would freeze "pending".
+    return json(status, {
+      headers: { "cache-control": "no-store" },
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error("booking write-status failed", detail);
+    return errorResponse(500, `write_status_failed:${detail.slice(0, 300)}`);
+  }
+};
+
+const handleAdminVakaStatus = async (request: Request, env: Env) => {
+  const auth = await requireAdmin(request, env);
+  if ("error" in auth) return auth.error;
+  const row = await getVakaIntegrationStatus(env.DB, String(auth.tenant.id));
+  const expectedApiWebhookUrl = buildVakaApiWebhookUrl(resolvePublicOrigin(request, env));
+  if (!row || row.status !== "connected") {
+    return json({
+      connected: false,
+      status: row?.status || "disconnected",
+      last_error: row?.last_error || null,
+      api_webhook_url: expectedApiWebhookUrl,
+      // App webhook (portal) ≠ API webhook (reservationResult).
+      app_webhook_url: `${resolvePublicOrigin(request, env)}/api/integrations/vaka/app-webhook`,
+    });
+  }
+
+  let apiWebhook: { registered: boolean; url: string | null; enabled: boolean | null } = {
+    registered: false,
+    url: null,
+    enabled: null,
+  };
+  try {
+    const hooks = await listVakaApiWebhooks(env, row.api_key);
+    const match = hooks.find((hook) => (hook.eventTypes || []).map(String).includes("reservationResult"));
+    if (match) {
+      apiWebhook = {
+        registered: true,
+        url: String(match.url || "").trim() || null,
+        enabled: match.enabled !== false,
+      };
+    }
+  } catch (err) {
+    console.warn("VAKA list API webhooks failed", err);
+  }
+  const lastResult = await getApiWebhookReceipt(env, String(auth.tenant.id));
+
+  return json({
+    connected: true,
+    status: row.status,
+    organisation_number: row.organisation_number,
+    customer_name: row.customer_name,
+    connected_at: row.connected_at,
+    subscription_reference: row.subscription_reference,
+    api_webhook_url: expectedApiWebhookUrl,
+    app_webhook_url: `${resolvePublicOrigin(request, env)}/api/integrations/vaka/app-webhook`,
+    api_webhook: apiWebhook,
+    last_reservation_result: lastResult,
+  });
+};
+
+const handleAdminVakaConnect = async (request: Request, env: Env) => {
+  const auth = await requireAdmin(request, env);
+  if ("error" in auth) return auth.error;
+  const body = await getJsonBody(request);
+  const approvalId = String(body?.approval_id || "").trim();
+  if (!approvalId) {
+    return errorResponse(400, "approval_id_required");
+  }
+  const result = await claimPendingByApprovalId(env, String(auth.tenant.id), approvalId);
+  if (!result.ok) {
+    const status = result.error === "pending_not_found" ? 404 : 409;
+    return errorResponse(status, result.error);
+  }
+  const apiWebhookUrl = buildVakaApiWebhookUrl(resolvePublicOrigin(request, env));
+  const ensured = await ensureReservationResultWebhook(env, result.integration.api_key, apiWebhookUrl);
+  if (!ensured.ok) {
+    console.warn("VAKA API webhook ensure failed on connect", ensured.error);
+  }
+  return json({
+    connected: true,
+    organisation_number: result.integration.organisation_number,
+    customer_name: result.integration.customer_name,
+    connected_at: result.integration.connected_at,
+    api_webhook_url: apiWebhookUrl,
+    api_webhook_ensure: ensured,
+  });
+};
+
+const handleAdminVakaEnsureWebhook = async (request: Request, env: Env) => {
+  const auth = await requireAdmin(request, env);
+  if ("error" in auth) return auth.error;
+  const integration = await getConnectedVakaIntegration(env.DB, String(auth.tenant.id));
+  if (!integration) {
+    return errorResponse(404, "vaka_not_connected");
+  }
+  const apiWebhookUrl = buildVakaApiWebhookUrl(resolvePublicOrigin(request, env));
+  const ensured = await ensureReservationResultWebhook(env, integration.api_key, apiWebhookUrl);
+  if (!ensured.ok) {
+    return errorResponse(502, ensured.error);
+  }
+  return json({
+    ...ensured,
+    api_webhook_url: apiWebhookUrl,
+  });
+};
+
+const handleAdminVakaDisconnect = async (request: Request, env: Env) => {
+  const auth = await requireAdmin(request, env);
+  if ("error" in auth) return auth.error;
+  await disableVakaIntegration(env.DB, String(auth.tenant.id));
+  return new Response(null, { status: 204 });
 };
 
 const handleAdminUsers = async (request: Request, env: Env) => {
@@ -3489,8 +3747,29 @@ export const router = async (request: Request, env: Env) => {
   if (request.method === "GET" && path === "/api/bookings/current") return handleCurrentBookings(request, env);
   if (request.method === "GET" && path === "/api/calendar") return handleCalendarDownload(request, env, url);
   if (request.method === "POST" && path === "/api/bookings") return handleCreateBooking(request, env);
+  if (request.method === "GET" && path.startsWith("/api/bookings/write-status/")) {
+    return handleBookingWriteStatus(request, env, path.split("/").pop() || "");
+  }
   if (request.method === "DELETE" && path.startsWith("/api/bookings/")) {
     return handleCancelBooking(request, env, path.split("/").pop() || "");
+  }
+  if (request.method === "POST" && path === "/api/integrations/vaka/app-webhook") {
+    return handleVakaAppWebhook(request, env);
+  }
+  if (request.method === "POST" && path === "/api/integrations/vaka/api-webhook") {
+    return handleVakaApiWebhook(request, env);
+  }
+  if (request.method === "GET" && path === "/api/admin/integrations/vaka") {
+    return handleAdminVakaStatus(request, env);
+  }
+  if (request.method === "POST" && path === "/api/admin/integrations/vaka/connect") {
+    return handleAdminVakaConnect(request, env);
+  }
+  if (request.method === "POST" && path === "/api/admin/integrations/vaka/ensure-webhook") {
+    return handleAdminVakaEnsureWebhook(request, env);
+  }
+  if (request.method === "DELETE" && path === "/api/admin/integrations/vaka") {
+    return handleAdminVakaDisconnect(request, env);
   }
 
   if (request.method === "GET" && path === "/api/availability/month") return handleAvailabilityMonth(request, env, url);

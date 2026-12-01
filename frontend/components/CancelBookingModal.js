@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { createElement } from "../hooks/dom.js";
+import { bookingInfoHighlight } from "../utils/linkify.js";
 
 export const CancelBookingModal = ({ booking, onClose, onConfirm }) => {
   if (!booking) {
@@ -35,12 +36,7 @@ export const CancelBookingModal = ({ booking, onClose, onConfirm }) => {
                 className: "booking-card-time",
                 children: [createElement("strong", { text: booking.timeLabel })],
               }),
-              booking.bookingMessage
-                ? createElement("div", {
-                    className: "booking-info-highlight",
-                    text: booking.bookingMessage,
-                  })
-                : null,
+              bookingInfoHighlight(booking.bookingMessage),
             ],
           }),
           createElement("div", {

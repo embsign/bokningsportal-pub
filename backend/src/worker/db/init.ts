@@ -4,6 +4,7 @@
 import migration001 from "../../../../db/migrations/001_initial_schema.sql";
 import migration002 from "../../../../db/migrations/002_tenant_last_changed.sql";
 import migration003 from "../../../../db/migrations/003_booking_object_info_and_daily_prices.sql";
+import migration004 from "../../../../db/migrations/004_vaka_integration.sql";
 import seedSql from "../../../../db/seed.sql";
 import { D1Database } from "../types.js";
 
@@ -87,6 +88,19 @@ export const initDb = async (db: D1Database) => {
       .first();
     if (!bookingConfirmationMessageColumn) {
       await db.exec(migration003);
+    }
+
+    const vakaIntegrationsTable = await db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .bind("tenant_vaka_integrations")
+      .first();
+    const vakaWriteStatusTable = await db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .bind("vaka_write_status")
+      .first();
+    // 004 is idempotent (IF NOT EXISTS); re-run if any VAKA table is missing.
+    if (!vakaIntegrationsTable || !vakaWriteStatusTable) {
+      await db.exec(migration004);
     }
 
     const demoTenantExists = await db.prepare("SELECT id FROM tenants WHERE id = ?").bind("demo-brf").first();

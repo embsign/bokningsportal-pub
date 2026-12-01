@@ -12,8 +12,14 @@ const getTimeLabel = ({ service, timeslot }) => {
 };
 
 const getPriceLabel = (service) => {
+  if ((service.source || "local") === "vaka") {
+    return "Hanteras av Axema";
+  }
   if (!service.priceText) {
     return "Ingen debitering";
+  }
+  if (service.priceText === "Hanteras av Axema") {
+    return service.priceText;
   }
   return service.priceText.replace(/^Debiteras:\s*/, "");
 };

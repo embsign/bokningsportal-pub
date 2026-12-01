@@ -35,7 +35,7 @@ const parseError = async (response) => {
   const contentType = response.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
     const data = await response.json();
-    return data?.detail || "internal_error";
+    return data?.detail || data?.error || "internal_error";
   }
   return "internal_error";
 };

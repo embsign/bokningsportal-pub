@@ -293,3 +293,16 @@ export const deleteBookingScreen = (id) =>
   apiRequest(`/admin/booking-screens/${id}`, {
     method: "DELETE",
   });
+
+export const getVakaIntegration = () => apiRequest("/admin/integrations/vaka");
+
+export const connectVakaIntegration = (approvalId) =>
+  apiRequest("/admin/integrations/vaka/connect", {
+    method: "POST",
+    body: JSON.stringify({ approval_id: approvalId }),
+  });
+
+export const disconnectVakaIntegration = () =>
+  apiRequest("/admin/integrations/vaka", {
+    method: "DELETE",
+  });

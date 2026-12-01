@@ -57,4 +57,11 @@ export interface Env {
   RFID_ABUSE_KV?: KVNamespace;
   /** Privat R2-bucket för signerade Android APK-releaser. */
   ANDROID_APK_R2?: R2Bucket;
+  /** VAKA Online: läs-cache + ephemeral write-status (v1:vaka:*). */
+  VAKA_CACHE_KV?: KVNamespace;
+  /** Integrator OAuth client (VAKA Online). */
+  VAKA_CLIENT_ID?: string;
+  VAKA_CLIENT_SECRET?: string;
+  /** Valfri webhook-shared-secret om VAKA signerar payloads. */
+  VAKA_WEBHOOK_SECRET?: string;
 }

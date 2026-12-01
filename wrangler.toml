@@ -1,7 +1,7 @@
 name = "bokningsportal"
 compatibility_date = "2026-04-14"
 pages_build_output_dir = "frontend/dist"
-minify = true
+# Obs: Pages-validering tillåter inte top-level "minify" i wrangler.toml.
 
 # Lokalt + CLI; CI skriver om binding med rätt database_id / kv_id vid deploy.
 [[d1_databases]]
@@ -20,6 +20,11 @@ id = "00000000-0000-0000-0000-000000000002"
 binding = "RFID_ABUSE_KV"
 id = "00000000-0000-0000-0000-000000000003"
 preview_id = "00000000-0000-0000-0000-000000000003"
+
+# VAKA Online läs-cache + ephemeral write-status (v1:vaka:*). Lokalt: placeholder-id.
+[[kv_namespaces]]
+binding = "VAKA_CACHE_KV"
+id = "00000000-0000-0000-0000-000000000004"
 
 # Privat R2-bucket med Android-APK:er, nycklar: bokningsportal-kiosk-<version>.apk
 [[r2_buckets]]

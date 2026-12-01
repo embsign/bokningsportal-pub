@@ -85,7 +85,8 @@ export const onRequest = async (context: { request: Request; env: Env }) => {
         headers: { "content-type": "application/json; charset=utf-8" },
       });
     return withCors(request, withD1Bookmark(response, sessionDb));
-  } catch {
+  } catch (err) {
+    console.error("api onRequest failed", err);
     const response = new Response(JSON.stringify({ detail: "internal_error" }), {
       status: 500,
       headers: { "content-type": "application/json; charset=utf-8" },

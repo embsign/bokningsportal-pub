@@ -15,6 +15,9 @@ const formatDuration = (service) => {
 };
 
 const formatPriceText = (service) => {
+  if ((service.source || "local") === "vaka") {
+    return "Hanteras av Axema";
+  }
   const dailyCents = [
     Number(service.price_monday_cents ?? service.price_weekday_cents ?? 0),
     Number(service.price_tuesday_cents ?? service.price_weekday_cents ?? 0),
@@ -66,5 +69,11 @@ export const getServices = async () => {
     priceFriday: Number(service.price_friday_cents ?? service.price_weekday_cents ?? 0),
     priceSaturday: Number(service.price_saturday_cents ?? service.price_weekend_cents ?? 0),
     priceSunday: Number(service.price_sunday_cents ?? service.price_weekend_cents ?? 0),
+    source: service.source || "local",
+    capabilities: {
+      canBlock: service.capabilities?.canBlock !== false,
+      canUnblock: service.capabilities?.canUnblock !== false,
+      awaitWriteConfirmation: service.capabilities?.awaitWriteConfirmation === true,
+    },
   }));
 };
