@@ -23,6 +23,7 @@ import {
   WRITE_PENDING_MAX_MS,
   type VakaWriteRecord,
 } from "./cache.js";
+import { bumpTenantLastChanged } from "../../tenantEtag.js";
 import { vakaFetch } from "./client.js";
 import { getConnectedVakaIntegration, setVakaDeviceId } from "./db.js";
 import {
@@ -39,6 +40,7 @@ import {
   parseVakaWeekSchedule,
   slotRangeIsoForDate,
   toVakaApiDateTime,
+  zonedWallTimeToUtc,
   type VakaWeekSchedule,
 } from "./schedule.js";
 
@@ -341,12 +343,29 @@ const findNextAvailableStart = (
       const { startIso, endIso } = slotRangeIsoForDate(ymd, slotDef.startMinutes, slotDef.lengthMinutes);
       const start = new Date(startIso);
       if (start.getTime() <= nowUtc.getTime()) continue;
-      const hit = resourceReservations.find((r) => overlaps(startIso, endIso, r.startTime, r.endTime));
+      const hit = findOverlappingReservation(resourceReservations, startIso, endIso, {
+        calendarYmd: ymd,
+      });
       if (hit) continue;
       return start;
     }
   }
   return null;
+};
+
+/** Common pass length from VAKA week schedule, or null when lengths differ / missing. */
+const inferSlotDurationMinutes = (week: VakaWeekSchedule | null): number | null => {
+  if (!week) return null;
+  let common: number | null = null;
+  for (const day of week) {
+    for (const slot of day) {
+      const len = Number(slot.lengthMinutes);
+      if (!Number.isFinite(len) || len <= 0) continue;
+      if (common === null) common = len;
+      else if (common !== len) return null;
+    }
+  }
+  return common;
 };
 
 const mapResourceToService = (
@@ -375,7 +394,7 @@ const mapResourceToService = (
     name: String(resource.name || "VAKA-resurs").trim() || "VAKA-resurs",
     description,
     booking_type: bookingType,
-    slot_duration_minutes: null,
+    slot_duration_minutes: single ? null : inferSlotDurationMinutes(week),
     full_day_start_time: fullDayStart,
     full_day_end_time: fullDayEnd,
     time_slot_start_time: null,
@@ -399,6 +418,45 @@ const overlaps = (aStart: string, aEnd: string, bStart: string, bEnd: string) =>
   const bs = new Date(bStart).getTime();
   const be = new Date(bEnd).getTime();
   return !(ae <= bs || as >= be);
+};
+
+const isServiceReservation = (r: { ownerType?: string | null }) =>
+  String(r.ownerType || "")
+    .trim()
+    .toLowerCase() === "service";
+
+/** Stockholm calendar-day bounds [00:00, next 00:00) for Axema date-range service blocks. */
+const stockholmDayBoundsIso = (ymd: string): { startIso: string; endIso: string } | null => {
+  const [y, m, d] = ymd.split("-").map(Number);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return null;
+  const start = zonedWallTimeToUtc(y, m - 1, d, 0, 0);
+  const nextUtc = new Date(Date.UTC(y, m - 1, d));
+  nextUtc.setUTCDate(nextUtc.getUTCDate() + 1);
+  const end = zonedWallTimeToUtc(nextUtc.getUTCFullYear(), nextUtc.getUTCMonth(), nextUtc.getUTCDate(), 0, 0);
+  return { startIso: start.toISOString(), endIso: end.toISOString() };
+};
+
+/**
+ * Prefer Service hits. For Service blocks also match Stockholm calendar-day coverage —
+ * Axema date-range blocks can miss overnight slot overlap on the last calendar day.
+ */
+const findOverlappingReservation = (
+  reservations: VakaReservation[],
+  startIso: string,
+  endIso: string,
+  options?: { calendarYmd?: string }
+): VakaReservation | undefined => {
+  const slotHits = reservations.filter((r) => overlaps(startIso, endIso, r.startTime, r.endTime));
+  const serviceSlot = slotHits.find(isServiceReservation);
+  if (serviceSlot) return serviceSlot;
+  if (slotHits[0]) return slotHits[0];
+  const ymd = options?.calendarYmd;
+  if (!ymd) return undefined;
+  const bounds = stockholmDayBoundsIso(ymd);
+  if (!bounds) return undefined;
+  return reservations.find(
+    (r) => isServiceReservation(r) && overlaps(bounds.startIso, bounds.endIso, r.startTime, r.endTime)
+  );
 };
 
 const resolveVakaUserIdForBooking = async (
@@ -432,20 +490,65 @@ const resolveVakaUserIdForBooking = async (
   return { userId, apartmentId };
 };
 
+const isUsableApartmentId = (value: string) => {
+  const apt = String(value || "").trim();
+  return Boolean(apt) && apt.toLowerCase() !== "admin";
+};
+
+/**
+ * Map VAKA userId → local apartment label for admin "Bokad av".
+ * One D1 DISTINCT apartments query, then cached Get Users by Apartment (no D1 in the loop).
+ */
 const buildUserIdToApartment = async (
   env: Env,
   apiKey: string,
   reservations: VakaReservation[],
-  apartmentHint?: string
+  options?: { apartmentHint?: string; tenantId?: string }
 ): Promise<Map<string, string>> => {
   const map = new Map<string, string>();
-  // Best-effort: when we know the viewing apartment, map its users.
-  if (apartmentHint) {
-    const users = await getUsersByApartment(env, apiKey, apartmentHint);
+  const needed = new Set(
+    reservations
+      .filter((r) => !isServiceReservation(r))
+      .map((r) => String(r.userId || "").trim())
+      .filter(Boolean)
+  );
+  if (!needed.size) return map;
+
+  const addApartmentUsers = async (apartmentId: string) => {
+    if (!isUsableApartmentId(apartmentId)) return;
+    const users = await getUsersByApartment(env, apiKey, apartmentId);
     for (const u of users) {
-      if (u.userId) map.set(String(u.userId), apartmentHint);
+      const userId = String(u.userId || "").trim();
+      if (userId) map.set(userId, apartmentId);
     }
+  };
+
+  const hint = String(options?.apartmentHint || "").trim();
+  if (hint) {
+    await addApartmentUsers(hint);
   }
+  const stillMissing = () => [...needed].some((id) => !map.has(id));
+  if (!stillMissing()) return map;
+
+  const tenantId = String(options?.tenantId || "").trim();
+  if (!tenantId) return map;
+
+  const rows = await env.DB.prepare(
+    `SELECT DISTINCT apartment_id AS apartment_id
+     FROM users
+     WHERE tenant_id = ?
+       AND is_active = 1
+       AND apartment_id IS NOT NULL
+       AND TRIM(apartment_id) != ''`
+  )
+    .bind(tenantId)
+    .all();
+  const apartments = (rows.results || [])
+    .map((row: { apartment_id?: string }) => String(row.apartment_id || "").trim())
+    .filter((apt) => isUsableApartmentId(apt) && apt !== hint);
+
+  // Parallel VAKA lookups (KV-cached); avoid per-row D1.
+  await Promise.all(apartments.map((apt) => addApartmentUsers(apt)));
   return map;
 };
 
@@ -541,13 +644,18 @@ export const vakaBookingProvider: BookingProvider = {
       return [];
     }
 
+    // Fresh reservations: Axema service blocks are created outside the portal and must not lag behind KV.
     const reservations = await getReservationsForDevice(env, integration.api_key, String(deviceId), {
+      skipCache: true,
       tenantId: String(auth.tenant.id),
     });
     const resourceReservations = reservations.filter((r) => String(r.resourceId) === parsed.externalId);
     const apartmentId = String(auth.user.apartment_id || "").trim();
     const { firstUserId } = await resourceIdsForUser(env, auth, integration.api_key);
-    const userMap = await buildUserIdToApartment(env, integration.api_key, resourceReservations, apartmentId);
+    const userMap = await buildUserIdToApartment(env, integration.api_key, resourceReservations, {
+      apartmentHint: apartmentId,
+      tenantId: String(auth.tenant.id),
+    });
 
     const days: WeekAvailabilityDay[] = [];
     const start = new Date(`${weekStart}T00:00:00.000Z`);
@@ -567,9 +675,11 @@ export const vakaBookingProvider: BookingProvider = {
         if (new Date(endIso).getTime() <= nowUtc.getTime()) {
           status = "disabled";
         } else {
-          const hit = resourceReservations.find((r) => overlaps(startIso, endIso, r.startTime, r.endTime));
+          const hit = findOverlappingReservation(resourceReservations, startIso, endIso, {
+            calendarYmd: ymd,
+          });
           if (hit) {
-            if (String(hit.ownerType || "") === "Service") {
+            if (isServiceReservation(hit)) {
               status = "blocked";
               blockId = hit.id;
             } else if (firstUserId && String(hit.userId || "") === firstUserId) {
@@ -578,11 +688,7 @@ export const vakaBookingProvider: BookingProvider = {
             } else {
               status = "booked";
               bookingId = encodeExternalId("vaka", hit.id);
-              if (hit.userId && userMap.has(String(hit.userId))) {
-                bookedBy = userMap.get(String(hit.userId)) || null;
-              } else if (hit.userId) {
-                bookedBy = String(hit.userId);
-              }
+              bookedBy = (hit.userId && userMap.get(String(hit.userId))) || null;
             }
           }
         }
@@ -625,7 +731,9 @@ export const vakaBookingProvider: BookingProvider = {
 
     let reservations: VakaReservation[] = [];
     try {
+      // Fresh reservations: Axema service blocks are created outside the portal and must not lag behind KV.
       reservations = await getReservationsForDevice(env, integration.api_key, String(deviceId), {
+        skipCache: true,
         tenantId: String(auth.tenant.id),
       });
     } catch (err) {
@@ -636,7 +744,10 @@ export const vakaBookingProvider: BookingProvider = {
     const apartmentId = String(auth.user.apartment_id || "").trim();
     let userMap = new Map<string, string>();
     try {
-      userMap = await buildUserIdToApartment(env, integration.api_key, resourceReservations, apartmentId);
+      userMap = await buildUserIdToApartment(env, integration.api_key, resourceReservations, {
+        apartmentHint: apartmentId,
+        tenantId: String(auth.tenant.id),
+      });
     } catch (err) {
       console.error("VAKA month availability user map failed", err);
     }
@@ -664,12 +775,14 @@ export const vakaBookingProvider: BookingProvider = {
         days.push({ date: ymd, status: "disabled" });
         continue;
       }
-      const hit = resourceReservations.find((r) => overlaps(startIso, endIso, r.startTime, r.endTime));
+      const hit = findOverlappingReservation(resourceReservations, startIso, endIso, {
+        calendarYmd: ymd,
+      });
       if (!hit) {
         days.push({ date: ymd, status: "available" });
         continue;
       }
-      if (String(hit.ownerType || "") === "Service") {
+      if (isServiceReservation(hit)) {
         days.push({ date: ymd, status: "blocked", block_id: hit.id || undefined });
         continue;
       }
@@ -685,9 +798,7 @@ export const vakaBookingProvider: BookingProvider = {
         date: ymd,
         status: "booked",
         booking_id: encodeExternalId("vaka", hit.id),
-        booked_by_apartment_id:
-          (hit.userId && userMap.get(String(hit.userId))) ||
-          (hit.userId ? String(hit.userId) : null),
+        booked_by_apartment_id: (hit.userId && userMap.get(String(hit.userId))) || null,
       });
     }
     return days;
@@ -719,11 +830,7 @@ export const vakaBookingProvider: BookingProvider = {
     });
 
     const resourceIds = Array.from(
-      new Set(
-        upcoming
-          .filter((r) => String(r.ownerType || "") !== "Service")
-          .map((r) => String(r.resourceId))
-      )
+      new Set(upcoming.filter((r) => !isServiceReservation(r)).map((r) => String(r.resourceId)))
     );
     const resourceEntries = await Promise.all(
       resourceIds.map(async (resourceId) => {
@@ -735,7 +842,7 @@ export const vakaBookingProvider: BookingProvider = {
 
     const out: CurrentBooking[] = [];
     for (const r of upcoming) {
-      if (String(r.ownerType || "") === "Service") {
+      if (isServiceReservation(r)) {
         if (!isAdmin) continue;
         out.push({
           id: encodeExternalId("vaka", r.id),
@@ -807,6 +914,13 @@ export const vakaBookingProvider: BookingProvider = {
     if (!result.ok) {
       const detail = extractVakaErrorDetail(result.data, "vaka_create_failed");
       console.error("VAKA create reservation failed", result.status, detail, result.data);
+      // Conflict/limit often means Axema state diverged (e.g. booked outside our UI) — drop KV + ETag.
+      await invalidateReservationCaches(env, {
+        tenantId: String(auth.tenant.id),
+        deviceId: integration.device_id,
+        userId: userResolved.userId,
+      });
+      await bumpTenantLastChanged(env.DB, String(auth.tenant.id));
       return { error: jsonError(result.status >= 400 ? result.status : 502, detail) };
     }
     const correlationId = String(result.data?.correlationId || "").trim() || crypto.randomUUID();
@@ -830,6 +944,8 @@ export const vakaBookingProvider: BookingProvider = {
       deviceId,
       userId: userResolved.userId,
     });
+    // Same ETag clock as local D1 bookings — force clients off 304 until they re-fetch.
+    await bumpTenantLastChanged(env.DB, String(auth.tenant.id));
 
     // Webhook may have already written a terminal status (race with pending put above).
     const already = await getWriteStatusRecord(env, correlationId);
@@ -861,6 +977,11 @@ export const vakaBookingProvider: BookingProvider = {
     );
     if (!result.ok) {
       const detail = extractVakaErrorDetail(result.data, "vaka_cancel_failed");
+      await invalidateReservationCaches(env, {
+        tenantId: String(auth.tenant.id),
+        deviceId: integration.device_id,
+      });
+      await bumpTenantLastChanged(env.DB, String(auth.tenant.id));
       return { error: jsonError(result.status >= 400 ? result.status : 502, detail) };
     }
     const correlationId = String(result.data?.correlationId || "").trim() || crypto.randomUUID();
@@ -875,6 +996,7 @@ export const vakaBookingProvider: BookingProvider = {
       tenantId: String(auth.tenant.id),
       deviceId: integration.device_id,
     });
+    await bumpTenantLastChanged(env.DB, String(auth.tenant.id));
 
     const already = await getWriteStatusRecord(env, correlationId);
     if (already?.status === "failed") {
@@ -912,6 +1034,7 @@ export const vakaBookingProvider: BookingProvider = {
         status: "failed",
         error: "write_timeout",
       });
+      await bumpTenantLastChanged(env.DB, String(auth.tenant.id));
       return { status: "failed", error: "write_timeout" };
     }
 
@@ -951,7 +1074,7 @@ const reconcilePendingWrite = async (
     });
     const match = reservations.find((r) => {
       if (String(r.resourceId) !== resourceId) return false;
-      if (String(r.ownerType || "") === "Service") return false;
+      if (isServiceReservation(r)) return false;
       // Prefer exact UTC instant, then Stockholm wall-clock (Axema display), never date-only.
       if (timesCloseEnough(r.startTime, record.startTime) && timesCloseEnough(r.endTime, record.endTime)) {
         return true;
@@ -968,6 +1091,7 @@ const reconcilePendingWrite = async (
       status: "succeeded",
       reservationId: String(match.id),
     });
+    await bumpTenantLastChanged(env.DB, String(auth.tenant.id));
     return { status: "succeeded", booking_id: encodeExternalId("vaka", String(match.id)) };
   }
 
@@ -984,6 +1108,7 @@ const reconcilePendingWrite = async (
     });
     if (reservations.some((r) => String(r.id) === reservationId)) return null;
     await putWriteStatus(env, correlationId, { ...record, status: "succeeded" });
+    await bumpTenantLastChanged(env.DB, String(auth.tenant.id));
     return { status: "succeeded", booking_id: encodeExternalId("vaka", reservationId) };
   }
 

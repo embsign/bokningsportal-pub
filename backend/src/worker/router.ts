@@ -2625,7 +2625,8 @@ const handleAvailabilityMonth = async (request: Request, env: Env, url: URL) => 
     try {
       const days = await externalProvider.getMonthAvailability(env, auth, bookingObjectId, month, nowUtc);
       if (!days) return errorResponse(404, "not_found");
-      return withTenantConditionalJson(request, auth.tenant, { days });
+      // No tenant ETag: Axema-side service blocks / bookings do not bump last_changed_at.
+      return json({ days }, { headers: { "cache-control": "no-store" } });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       console.error("external month availability failed", detail);
@@ -2650,7 +2651,8 @@ const handleAvailabilityWeek = async (request: Request, env: Env, url: URL) => {
     try {
       const days = await externalProvider.getWeekAvailability(env, auth, bookingObjectId, weekStart, nowUtc);
       if (!days) return errorResponse(404, "not_found");
-      return withTenantConditionalJson(request, auth.tenant, { days });
+      // No tenant ETag: Axema-side service blocks / bookings do not bump last_changed_at.
+      return json({ days }, { headers: { "cache-control": "no-store" } });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       console.error("external week availability failed", detail);

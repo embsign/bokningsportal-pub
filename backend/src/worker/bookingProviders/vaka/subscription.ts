@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import type { Env } from "../../types.js";
+import { bumpTenantLastChanged } from "../../tenantEtag.js";
 import { rememberApiWebhookReceipt } from "./apiWebhooks.js";
 import { getWriteStatusRecord, putWriteStatus } from "./cache.js";
 import { generateVakaApiKey, setVakaSubscriptionState } from "./client.js";
@@ -152,6 +153,10 @@ export const handleVakaApiWebhook = async (request: Request, env: Env): Promise<
         reservationId: reservationId || existing.reservationId,
         error: succeeded ? undefined : errorDescription || "vaka_operation_failed",
       });
+      // Succeeded or failed: Axema may have diverged; invalidate client ETag either way.
+      if (existing.tenantId) {
+        await bumpTenantLastChanged(env.DB, existing.tenantId);
+      }
     }
     if (existing.tenantId) {
       await rememberApiWebhookReceipt(env, existing.tenantId, {

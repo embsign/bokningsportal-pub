@@ -14,7 +14,9 @@ export const ServiceCard = ({ service, isSelected, onSelect }) => {
     onClick: onSelect,
     children: [
       createElement("div", { className: "service-title", text: service.name }),
-      createElement("div", { className: "service-pill", text: service.duration }),
+      service.duration
+        ? createElement("div", { className: "service-pill", text: service.duration })
+        : null,
       createElement("div", { className: "service-meta", text: `Nästa lediga tid: ${service.nextAvailable}` }),
       price,
     ],

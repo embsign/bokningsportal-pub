@@ -4,9 +4,27 @@
 /**
  * ETag for tenant-scoped GET responses: derived from tenants.last_changed_at (via SHA-256 prefix).
  * Clients send If-None-Match → 304 when the tenant version is unchanged.
+ *
+ * Local booking mutations bump last_changed_at via D1 triggers. External providers (VAKA)
+ * must call bumpTenantLastChanged after portal-initiated writes. Availability for external
+ * objects deliberately skips this ETag path — Axema-side changes (e.g. service blocks) are
+ * not reflected in last_changed_at.
  */
 
+import type { D1Database } from "./types.js";
+
 export type TenantEtagSource = { id: string; last_changed_at: string };
+
+/** Bump tenants.last_changed_at so conditional GETs stop returning 304 with stale payloads. */
+export const bumpTenantLastChanged = async (db: D1Database, tenantId: string): Promise<void> => {
+  const id = String(tenantId || "").trim();
+  if (!id) return;
+  try {
+    await db.prepare(`UPDATE tenants SET last_changed_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(id).run();
+  } catch (err) {
+    console.error("bumpTenantLastChanged failed", id, err);
+  }
+};
 
 export const buildTenantEntityTag = async (tenantId: string, lastChangedAt: string): Promise<string> => {
   const input = new TextEncoder().encode(`${tenantId}\n${lastChangedAt}`);

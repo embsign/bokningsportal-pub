@@ -2833,8 +2833,12 @@ const applyLocalDayStatusPatches = (days, { mineDayIds = [], cancelledDayIds = [
     return day;
   });
 
+const isExternalAvailabilityService = (service) =>
+  Boolean(service?.capabilities?.awaitWriteConfirmation) || String(service?.id || "").startsWith("ext:");
+
 const loadMonthAvailability = async (service, year, monthIndex, { skipEtag = false } = {}) => {
   const key = `${service.id}-${year}-${monthIndex}`;
+  const effectiveSkipEtag = skipEtag || isExternalAvailabilityService(service);
   store.setState((prev) => ({
     availabilityLoading: true,
     availabilityMonthRequestKey: key,
@@ -2845,7 +2849,7 @@ const loadMonthAvailability = async (service, year, monthIndex, { skipEtag = fal
     },
   }));
   try {
-    const days = await getMonthAvailability(service.id, year, monthIndex, { skipEtag });
+    const days = await getMonthAvailability(service.id, year, monthIndex, { skipEtag: effectiveSkipEtag });
     store.setState((prev) => {
       if (prev.availabilityMonthRequestKey !== key) {
         return {};
@@ -2891,6 +2895,7 @@ const refreshSelectedServiceAvailability = async ({ skipEtag = true } = {}) => {
 
 const loadWeekAvailability = async (service, weekStart, { skipEtag = false } = {}) => {
   const key = weekAvailabilityStateKey(service.id, weekStart);
+  const effectiveSkipEtag = skipEtag || isExternalAvailabilityService(service);
   store.setState((prev) => ({
     availabilityLoading: true,
     availabilityWeekRequestKey: key,
@@ -2901,7 +2906,7 @@ const loadWeekAvailability = async (service, weekStart, { skipEtag = false } = {
     uiStates: { ...prev.uiStates, time: "loading" },
   }));
   try {
-    const days = await getWeekAvailability(service.id, weekStart, { skipEtag });
+    const days = await getWeekAvailability(service.id, weekStart, { skipEtag: effectiveSkipEtag });
     store.setState((prev) => {
       if (prev.availabilityWeekRequestKey !== key) {
         return {};
@@ -3560,6 +3565,19 @@ const loadWeekAvailability = async (service, weekStart, { skipEtag = false } = {
             bookingErrorDetail: error?.detail || "booking_failed",
             uiStates: { ...prev.uiStates, confirmation: "error" },
           }));
+          // Failed VAKA book often means Axema already changed (external booking) — force calendar reload.
+          if ((currentState.selectedService?.source || "local") === "vaka") {
+            clearApiEtagCache();
+            try {
+              await refreshSelectedServiceAvailability({ skipEtag: true });
+              const bookingsData = await getCurrentBookings({ skipEtag: true });
+              store.setState({
+                bookings: bookingsData.filter(isBookingCurrentOrFuture),
+              });
+            } catch (refreshError) {
+              console.error("Kunde inte uppdatera kalender efter misslyckad bokning.", refreshError);
+            }
+          }
         }
       },
       errorDetail:
