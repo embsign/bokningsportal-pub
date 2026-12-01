@@ -5,8 +5,9 @@ import landingScreen500WebpUrl from "./img/screen-500.webp";
 import landingScreen1000WebpUrl from "./img/screen-1000.webp";
 import landingScreen500PngUrl from "./img/screen-500.png";
 import landingScreen1000PngUrl from "./img/screen-1000.png";
-// Bust poisoned CDN entry that once cached index.html as /assets/index-*.js.
 import { Header } from "./components/Header.js";
+/** Emitted into the bundle so Vite content-hash changes after CDN poison incidents. */
+const ASSET_CACHE_EPOCH = "2026-12-01-cdn-bust-2";
 import { ServiceSelection } from "./screens/ServiceSelection.js";
 import { DateSelection } from "./screens/DateSelection.js";
 import { TimeSelection } from "./screens/TimeSelection.js";
@@ -5514,6 +5515,7 @@ const loadWeekAvailability = async (service, weekStart, { skipEtag = false } = {
     }
     const landing = createElement("div", {
       className: "landing-page",
+      attrs: { "data-cache-epoch": ASSET_CACHE_EPOCH },
       children: [
       createElement("div", {
         className: "landing-top-banner",
