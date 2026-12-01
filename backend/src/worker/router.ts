@@ -2306,10 +2306,17 @@ const mergeCurrentBookings = async (env: Env, auth: { user: any; tenant: any }) 
   );
 };
 
+/** Tenant ETag must not cover Axema-backed payloads — a timed-out empty merge would 304-stick. */
+const tenantHasVakaIntegration = async (env: Env, tenantId: string) =>
+  Boolean(await getConnectedVakaIntegration(env.DB, tenantId));
+
 const handleServices = async (request: Request, env: Env) => {
   const auth = await requireAuth(request, env);
   if ("error" in auth) return auth.error;
   const services = await buildAllServicesForAuth(env, auth);
+  if (await tenantHasVakaIntegration(env, String(auth.tenant.id))) {
+    return json({ services }, { headers: { "cache-control": "no-store" } });
+  }
   return withTenantConditionalJson(request, auth.tenant, { services });
 };
 
@@ -2317,6 +2324,9 @@ const handleCurrentBookings = async (request: Request, env: Env) => {
   const auth = await requireAuth(request, env);
   if ("error" in auth) return auth.error;
   const bookings = await mergeCurrentBookings(env, auth);
+  if (await tenantHasVakaIntegration(env, String(auth.tenant.id))) {
+    return json({ bookings }, { headers: { "cache-control": "no-store" } });
+  }
   return withTenantConditionalJson(request, auth.tenant, { bookings });
 };
 
@@ -2330,7 +2340,7 @@ const handleBootstrap = async (request: Request, env: Env) => {
     buildAllServicesForAuth(env, auth),
     mergeCurrentBookings(env, auth),
   ]);
-  return withTenantConditionalJson(request, auth.tenant, {
+  const payload = {
     tenant: { id: auth.tenant.id, name: auth.tenant.name },
     user: {
       id: auth.user.id,
@@ -2340,7 +2350,11 @@ const handleBootstrap = async (request: Request, env: Env) => {
     },
     services,
     bookings,
-  });
+  };
+  if (await tenantHasVakaIntegration(env, String(auth.tenant.id))) {
+    return json(payload, { headers: { "cache-control": "no-store" } });
+  }
+  return withTenantConditionalJson(request, auth.tenant, payload);
 };
 
 const handleCreateBooking = async (request: Request, env: Env) => {

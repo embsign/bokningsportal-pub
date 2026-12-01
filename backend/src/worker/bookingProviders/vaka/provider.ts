@@ -162,7 +162,10 @@ const getUsersByApartment = async (
   );
   if (!result.ok) return [];
   const users = Array.isArray(result.data?.userAccounts) ? result.data.userAccounts : [];
-  await vakaCachePutJson(env, cacheKey, users);
+  // Never cache empty — a transient Axema miss would hide all apartment resources for TTL.
+  if (users.length) {
+    await vakaCachePutJson(env, cacheKey, users);
+  }
   return users;
 };
 
@@ -178,12 +181,15 @@ const getResourceById = async (env: Env, apiKey: string, resourceId: string): Pr
   return result.data;
 };
 
+const VAKA_LIST_MAX_PAGES = 20;
+
 const getAllResources = async (env: Env, apiKey: string, deviceId: string): Promise<VakaResource[]> => {
   const cacheKey = `resources-all:${deviceId}`;
   const cached = await vakaCacheGetJson<VakaResource[]>(env, cacheKey);
   if (cached) return cached;
   const resources: VakaResource[] = [];
   let continuationToken: string | undefined;
+  let pages = 0;
   do {
     const result = await vakaFetch<{ resources?: VakaResource[]; continuationToken?: string }>(
       env,
@@ -195,7 +201,8 @@ const getAllResources = async (env: Env, apiKey: string, deviceId: string): Prom
     resources.push(...page);
     const nextToken = result.data?.continuationToken ? String(result.data.continuationToken) : "";
     continuationToken = nextToken && nextToken !== continuationToken ? nextToken : undefined;
-  } while (continuationToken);
+    pages += 1;
+  } while (continuationToken && pages < VAKA_LIST_MAX_PAGES);
   await vakaCachePutJson(env, cacheKey, resources);
   return resources;
 };
@@ -212,6 +219,7 @@ const getTimeSchedules = async (
   }
   const map = new Map<string, VakaWeekSchedule>();
   let continuationToken: string | undefined;
+  let pages = 0;
   do {
     const result = await vakaFetch<{ timeSchedules?: VakaTimeSchedule[]; continuationToken?: string }>(
       env,
@@ -227,7 +235,8 @@ const getTimeSchedules = async (
     }
     const nextToken = result.data?.continuationToken ? String(result.data.continuationToken) : "";
     continuationToken = nextToken && nextToken !== continuationToken ? nextToken : undefined;
-  } while (continuationToken);
+    pages += 1;
+  } while (continuationToken && pages < VAKA_LIST_MAX_PAGES);
   await vakaCachePutJson(env, cacheKey, Object.fromEntries(map.entries()));
   return map;
 };
@@ -246,19 +255,33 @@ const getReservationsForDevice = async (
   }
   const reservations: VakaReservation[] = [];
   let continuationToken: string | undefined;
+  let pages = 0;
+  let fetchFailed = false;
   do {
     const result = await vakaFetch<{ reservations?: VakaReservation[]; continuationToken?: string }>(
       env,
       `/v1/reservations/${encodeURIComponent(deviceId)}/all`,
       { apiKey, query: { pageSize: 100, continuationToken } }
     );
-    if (!result.ok) break;
+    if (!result.ok) {
+      fetchFailed = true;
+      break;
+    }
     const page = Array.isArray(result.data?.reservations) ? result.data.reservations : [];
     reservations.push(...page);
     const nextToken = result.data?.continuationToken ? String(result.data.continuationToken) : "";
     continuationToken = nextToken && nextToken !== continuationToken ? nextToken : undefined;
-  } while (continuationToken);
-  if (!busted) {
+    pages += 1;
+  } while (continuationToken && pages < VAKA_LIST_MAX_PAGES);
+  // Axema blip must not wipe "Mina bokningar" — prefer last good KV payload.
+  if (fetchFailed && reservations.length === 0) {
+    const stale = await vakaCacheGetJson<VakaReservation[]>(env, cacheKey);
+    if (Array.isArray(stale) && stale.length) {
+      console.warn("VAKA reservations-all stale-if-error", deviceId);
+      return stale;
+    }
+  }
+  if (!busted && reservations.length > 0) {
     await vakaCachePutJson(env, cacheKey, reservations, 30);
   }
   return reservations;
@@ -280,13 +303,21 @@ const getReservationsByUser = async (
     `/v1/reservations/users/${encodeURIComponent(userId)}/reservations`,
     { apiKey }
   );
-  if (!result.ok) return [];
+  if (!result.ok) {
+    const stale = await vakaCacheGetJson<VakaReservation[]>(env, cacheKey);
+    if (Array.isArray(stale) && stale.length) {
+      console.warn("VAKA reservations-user stale-if-error", userId);
+      return stale;
+    }
+    return [];
+  }
   const list = Array.isArray(result.data)
     ? result.data
     : Array.isArray((result.data as { reservations?: VakaReservation[] })?.reservations)
       ? ((result.data as { reservations?: VakaReservation[] }).reservations as VakaReservation[])
       : [];
-  if (!options?.skipCache) {
+  // Never cache an empty list — a transient Axema miss would hide the user's bookings for TTL.
+  if (!options?.skipCache && list.length > 0) {
     await vakaCachePutJson(env, cacheKey, list, 30);
   }
   return list;
@@ -543,9 +574,12 @@ const buildUserIdToApartment = async (
   )
     .bind(tenantId)
     .all();
+  // Cap fan-out: full-tenant apartment scans on every calendar load were hanging Axema.
+  const MAX_APARTMENT_LOOKUPS = 15;
   const apartments = (rows.results || [])
     .map((row: { apartment_id?: string }) => String(row.apartment_id || "").trim())
-    .filter((apt) => isUsableApartmentId(apt) && apt !== hint);
+    .filter((apt) => isUsableApartmentId(apt) && apt !== hint)
+    .slice(0, MAX_APARTMENT_LOOKUPS);
 
   // Parallel VAKA lookups (KV-cached); avoid per-row D1.
   await Promise.all(apartments.map((apt) => addApartmentUsers(apt)));
@@ -644,18 +678,20 @@ export const vakaBookingProvider: BookingProvider = {
       return [];
     }
 
-    // Fresh reservations: Axema service blocks are created outside the portal and must not lag behind KV.
+    // Use KV unless recently busted after a portal write (skipCache-on-every-nav hung Axema).
     const reservations = await getReservationsForDevice(env, integration.api_key, String(deviceId), {
-      skipCache: true,
       tenantId: String(auth.tenant.id),
     });
     const resourceReservations = reservations.filter((r) => String(r.resourceId) === parsed.externalId);
     const apartmentId = String(auth.user.apartment_id || "").trim();
+    const isAdmin = auth.user.is_admin === 1 || auth.user.is_account_owner === 1;
     const { firstUserId } = await resourceIdsForUser(env, auth, integration.api_key);
-    const userMap = await buildUserIdToApartment(env, integration.api_key, resourceReservations, {
-      apartmentHint: apartmentId,
-      tenantId: String(auth.tenant.id),
-    });
+    const userMap = isAdmin
+      ? await buildUserIdToApartment(env, integration.api_key, resourceReservations, {
+          apartmentHint: apartmentId,
+          tenantId: String(auth.tenant.id),
+        })
+      : new Map<string, string>();
 
     const days: WeekAvailabilityDay[] = [];
     const start = new Date(`${weekStart}T00:00:00.000Z`);
@@ -731,9 +767,8 @@ export const vakaBookingProvider: BookingProvider = {
 
     let reservations: VakaReservation[] = [];
     try {
-      // Fresh reservations: Axema service blocks are created outside the portal and must not lag behind KV.
+      // KV unless busted after portal write — always-skipCache made month stepping stall on Axema.
       reservations = await getReservationsForDevice(env, integration.api_key, String(deviceId), {
-        skipCache: true,
         tenantId: String(auth.tenant.id),
       });
     } catch (err) {
@@ -742,14 +777,17 @@ export const vakaBookingProvider: BookingProvider = {
     const resourceReservations = reservations.filter((r) => String(r.resourceId) === parsed.externalId);
     const { firstUserId } = await resourceIdsForUser(env, auth, integration.api_key);
     const apartmentId = String(auth.user.apartment_id || "").trim();
+    const isAdmin = auth.user.is_admin === 1 || auth.user.is_account_owner === 1;
     let userMap = new Map<string, string>();
-    try {
-      userMap = await buildUserIdToApartment(env, integration.api_key, resourceReservations, {
-        apartmentHint: apartmentId,
-        tenantId: String(auth.tenant.id),
-      });
-    } catch (err) {
-      console.error("VAKA month availability user map failed", err);
+    if (isAdmin) {
+      try {
+        userMap = await buildUserIdToApartment(env, integration.api_key, resourceReservations, {
+          apartmentHint: apartmentId,
+          tenantId: String(auth.tenant.id),
+        });
+      } catch (err) {
+        console.error("VAKA month availability user map failed", err);
+      }
     }
 
     const [yearStr, monthStr] = month.split("-");
@@ -809,19 +847,28 @@ export const vakaBookingProvider: BookingProvider = {
     if (!integration) return [];
     const isAdmin = auth.user.is_admin === 1 || auth.user.is_account_owner === 1;
     let reservations: VakaReservation[] = [];
-    if (isAdmin) {
-      const deviceId = integration.device_id;
-      if (!deviceId) return [];
-      reservations = await getReservationsForDevice(env, integration.api_key, String(deviceId), {
-        tenantId: String(auth.tenant.id),
-      });
-    } else {
-      const { firstUserId } = await resourceIdsForUser(env, auth, integration.api_key);
-      if (!firstUserId) return [];
-      const busted = await reservationsCacheBusted(env, String(auth.tenant.id));
-      reservations = await getReservationsByUser(env, integration.api_key, firstUserId, {
-        skipCache: busted,
-      });
+    try {
+      if (isAdmin) {
+        const deviceId = integration.device_id;
+        if (!deviceId) return [];
+        reservations = await getReservationsForDevice(env, integration.api_key, String(deviceId), {
+          tenantId: String(auth.tenant.id),
+        });
+      } else {
+        const { firstUserId } = await resourceIdsForUser(env, auth, integration.api_key);
+        if (!firstUserId) {
+          // Apartment→VAKA user lookup failed/empty; do not pretend the user has no bookings.
+          console.warn("VAKA listCurrentBookings missing vaka user", auth.user?.apartment_id);
+          return [];
+        }
+        const busted = await reservationsCacheBusted(env, String(auth.tenant.id));
+        reservations = await getReservationsByUser(env, integration.api_key, firstUserId, {
+          skipCache: busted,
+        });
+      }
+    } catch (err) {
+      console.error("VAKA listCurrentBookings reservations failed", err);
+      return [];
     }
     const now = new Date(nowIso).getTime();
     const upcoming = reservations.filter((r) => {

@@ -8,6 +8,8 @@ const TOKEN_URL =
   "https://login.microsoftonline.com/9968fc31-c55a-484e-975f-36ed01948291/oauth2/v2.0/token";
 const TOKEN_SCOPE = "api://46298672-5d4a-4a7e-8402-c1f0cc3366e3/.default";
 const API_BASE = "https://api.vakaonline.se";
+/** Axema can stall; bound every call so bootstrap/calendar cannot hang the Worker. */
+export const VAKA_FETCH_TIMEOUT_MS = 12_000;
 
 type CachedToken = { accessToken: string; expiresAtMs: number };
 
@@ -39,6 +41,7 @@ export const getVakaAccessToken = async (env: Env): Promise<string> => {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
+    signal: AbortSignal.timeout(VAKA_FETCH_TIMEOUT_MS),
   });
   if (!response.ok) {
     const errText = (await response.text().catch(() => "")).slice(0, 400);
@@ -71,6 +74,7 @@ export type VakaRequestOptions = {
   apiKey: string;
   body?: unknown;
   query?: Record<string, string | number | boolean | undefined>;
+  timeoutMs?: number;
 };
 
 export const vakaFetch = async <T = unknown>(
@@ -96,11 +100,24 @@ export const vakaFetch = async <T = unknown>(
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(options.body);
   }
-  const response = await fetch(url.toString(), {
-    method: options.method || "GET",
-    headers,
-    body,
-  });
+  const timeoutMs = Math.max(1_000, Number(options.timeoutMs || VAKA_FETCH_TIMEOUT_MS));
+  let response: Response;
+  try {
+    response = await fetch(url.toString(), {
+      method: options.method || "GET",
+      headers,
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const timedOut = err instanceof Error && (err.name === "TimeoutError" || /aborted|timeout/i.test(message));
+    return {
+      ok: false,
+      status: timedOut ? 504 : 502,
+      data: { error: timedOut ? "vaka_timeout" : "vaka_fetch_failed", detail: message.slice(0, 200) },
+    };
+  }
   const text = await response.text();
   let data: unknown = null;
   if (text) {
@@ -125,6 +142,7 @@ export const generateVakaApiKey = async (env: Env, approvalId: string): Promise<
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
     },
+    signal: AbortSignal.timeout(VAKA_FETCH_TIMEOUT_MS),
   });
   const rawText = (await response.text().catch(() => "")).slice(0, 400);
   let payload: { apiKey?: string; api_key?: string } = {};

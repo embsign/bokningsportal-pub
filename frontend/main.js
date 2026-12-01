@@ -2579,7 +2579,9 @@ const buildConfirmationCalendarEvent = (state, range) => {
 };
 
 const markMonthDayAsMine = (days, selectedDayId) =>
-  (days || []).map((day) => (day.id === selectedDayId ? { ...day, status: "mine" } : day));
+  (days || []).map((day) =>
+    day.id === selectedDayId && day.status !== "outside" ? { ...day, status: "mine" } : day
+  );
 
 const markWeekSlotAsMine = (weekDays, selectedSlotId) =>
   (weekDays || []).map((day) => ({
@@ -2823,6 +2825,10 @@ const calendarDayIdFromBooking = (booking) => {
 
 const applyLocalDayStatusPatches = (days, { mineDayIds = [], cancelledDayIds = [] } = {}) =>
   (days || []).map((day) => {
+    // Never promote padding days from adjacent months — that made e.g. 6/1 appear in December.
+    if (day.status === "outside") {
+      return day;
+    }
     // mine wins over cancelled so a re-book after cancel stays yellow.
     if (mineDayIds.includes(day.id)) {
       return { ...day, status: "mine" };
@@ -3129,15 +3135,16 @@ const loadWeekAvailability = async (service, weekStart, { skipEtag = false } = {
       };
     }
     const days = (isMonthDataCurrent ? state.availabilityMonth || [] : []).map((day) => {
+      // Padding days from adjacent months must stay hidden even if mineDayIds matches.
+      if (day.status === "outside") {
+        return day;
+      }
       // Prefer mine over cancelled so re-booking the same day after cancel turns yellow again.
       let statusPatchedDay = day;
       if (state.mineDayIds.includes(day.id)) {
         statusPatchedDay = { ...day, status: "mine" };
       } else if (state.cancelledDayIds.includes(day.id)) {
         statusPatchedDay = { ...day, status: "available", bookingId: null };
-      }
-      if (statusPatchedDay.status === "outside") {
-        return statusPatchedDay;
       }
       const priceCents = getServicePriceForDate(state.selectedService, statusPatchedDay.date);
       const externalBilling =
