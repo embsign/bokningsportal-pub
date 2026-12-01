@@ -1,4 +1,6 @@
-# Hashed bundles — long cache (filenames change on each build).
+# Hashed bundles — long browser cache (filenames change on each build).
+# Do NOT rely on CDN alone: a deploy race once cached index.html at a .js URL with
+# these headers (immutable). Production deploy purges the zone after upload.
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 

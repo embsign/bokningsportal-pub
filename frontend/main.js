@@ -5,6 +5,7 @@ import landingScreen500WebpUrl from "./img/screen-500.webp";
 import landingScreen1000WebpUrl from "./img/screen-1000.webp";
 import landingScreen500PngUrl from "./img/screen-500.png";
 import landingScreen1000PngUrl from "./img/screen-1000.png";
+// Bust poisoned CDN entry that once cached index.html as /assets/index-*.js.
 import { Header } from "./components/Header.js";
 import { ServiceSelection } from "./screens/ServiceSelection.js";
 import { DateSelection } from "./screens/DateSelection.js";
